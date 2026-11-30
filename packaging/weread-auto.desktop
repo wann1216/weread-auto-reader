@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=微信读书自动阅读
+Name[en]=Weread Auto Reader
+Comment=登录微信读书，设定间隔自动翻页，读完自动继续下一本
+Comment[en]=Auto page-turning for Weread with configurable interval
+Exec=/usr/bin/flatpak run --branch=stable --arch=aarch64 --command=weread-auto.py com.user.wereadautoread
+Icon=com.user.wereadautoread
+Terminal=false
+Type=Application
+Categories=Office;Viewer;
+StartupNotify=true
+X-Flatpak=com.user.wereadautoread

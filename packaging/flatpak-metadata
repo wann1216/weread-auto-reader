@@ -1,0 +1,16 @@
+[Application]
+name=com.user.wereadautoread
+runtime=org.gnome.Platform/aarch64/51
+sdk=org.gnome.Platform/aarch64/51
+command=weread-auto.py
+
+[Context]
+shared=network;ipc;
+sockets=x11;wayland;
+devices=dri;
+filesystems=home;
+
+[Environment]
+LIBGL_ALWAYS_SOFTWARE=1
+WEBKIT_DISABLE_COMPOSITING_MODE=1
+GDK_GL=disable
