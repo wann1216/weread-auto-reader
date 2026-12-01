@@ -255,6 +255,13 @@ checkbutton check:checked:hover { background-color: #268944; }
    （GTK3 的 CSS margin 对盒子子部件不总生效，用 set_size_request + valign 更稳）。 */
 .btn-header { padding: 2px 10px; font-size: 12px; min-height: 0;
               border-radius: 6px; }
+/* 后台计时图标按钮：贴最小化左边，尺寸对齐窗口按钮 */
+.headerbar button.bg-toggle { padding: 2px 7px; min-height: 22px; min-width: 22px;
+                             border-radius: 6px; }
+/* 开启态：蓝色描边 + 浅蓝底，一眼能看出当前挂着后台计时 */
+.headerbar button.bg-toggle:checked {
+    background-color: #E3F0FF; border-color: #3A8EE6; color: #1B6FD1; }
+.headerbar button.bg-toggle:checked:hover { background-color: #D2E6FF; }
 /* 圆角方形装饰块（随标题栏缩小） */
 .geo-a { background-color: #9E9E9E; border-radius: 4px; }
 .geo-b { background-color: #CFCFCF; border-radius: 4px; }
@@ -369,69 +376,63 @@ class WereadApp(Gtk.Application):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         win.add(root)
 
-        # ===== 顶部包豪斯标题条 =====
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        header.get_style_context().add_class("header")
-        header.set_size_request(-1, 36)
+        # ===== 顶部标题栏（GTK 自绘 / CSD）=====
+        # 原来是系统装饰（SSD）：最小化/最大化/关闭由窗口管理器画，
+        # 程序没有任何办法往那三个按钮里插自己的东西。
+        # 改成 Gtk.HeaderBar 自绘标题栏后，三个窗口按钮仍由 GTK 按主题画在最右端，
+        # 但可以在它们左边 pack 自己的按钮 —— 这是「后台计时」图标按钮
+        # 能贴在最小化左边的唯一办法。
+        hb = Gtk.HeaderBar()
+        hb.set_show_close_button(True)
+        # 标题文字用 custom_title 控制（显示为空），但窗口标题要留着：
+        # 任务栏、窗口列表、wmctrl 都靠它识别窗口，清空就成无名窗口了。
+        hb.set_title("微信读书 · 自动阅读")
+        win.set_titlebar(hb)
+        self.header = hb
+
+        # 自定义标题：正常模式留空，后台计时模式显示提示语
+        self.header_title = Gtk.Label(label="")
+        self.header_title.get_style_context().add_class("header-title")
+        hb.set_custom_title(self.header_title)
+
+        # 左侧灰阶圆角方块（包豪斯几何装饰）
         hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        hbox.set_margin_left(10)
-        # 灰阶圆角方块（包豪斯几何）—— 随标题栏一起压小
         for cls in ("geo-a", "geo-b", "geo-c"):
             b = Gtk.Box()
             b.get_style_context().add_class(cls)
             b.set_size_request(6, 14)
+            b.set_valign(Gtk.Align.CENTER)
             hbox.pack_start(b, False, False, 0)
-        # 标题文字已去掉（用户要求）：顶部只留几何装饰 + 右侧控制台开关
-        header.pack_start(hbox, True, True, 0)
-        # 右侧按钮组：用单个 HBox 一次 pack_end，顺序确定（左=返回，右=控制台）。
-        # 连续两次 pack_end 的话 GTK3 的插入位置依赖实现细节，容易左右颠倒。
-        hbtns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        # 右边距 8 太贴窗口边缘（截图里按钮几乎碰到圆角/边框），
-        # 加到 18 让按钮与窗口右侧留出呼吸空间。
-        hbtns.set_margin_right(18)
+        hb.pack_start(hbox)
+        self.header_left = hbox
+
         # 本地书的常驻出口：打开本地书时才出现，纯阅读模式下也可见
         # （控制台被藏起来时，这是窗口里唯一的返回入口）。
         self.back_btn = Gtk.Button(label="← 微信读书")
         self.back_btn.get_style_context().add_class("btn-header")
         self.back_btn.set_tooltip_text("退出本地图书，回到微信读书首页（Esc）")
         self.back_btn.connect("clicked", lambda w: self.open_home())
-        self.back_btn.set_size_request(-1, 26)      # 别吃满标题栏高度
-        self.back_btn.set_valign(Gtk.Align.CENTER)  # 上下自动留白
+        self.back_btn.set_valign(Gtk.Align.CENTER)
         self.back_btn.set_no_show_all(True)   # 默认不随 show_all 冒出来
-        hbtns.pack_start(self.back_btn, False, False, 0)
         # 纯阅读模式下右侧控制台会被整个隐藏，这里保留一个常驻切换入口，
         # 否则控制台藏起来后 pure_switch 也点不到、无法恢复。
         self.console_btn = Gtk.Button(label="隐藏控制台")
         self.console_btn.get_style_context().add_class("btn-header")
-        self.console_btn.set_tooltip_text("切换纯阅读模式（隐藏/显示控制台与网页工具栏），也可按 P 或 C 键")
+        self.console_btn.set_tooltip_text(
+            "切换纯阅读模式（隐藏/显示控制台与网页工具栏），也可按 P 或 C 键")
         self.console_btn.connect("clicked", self.on_console_toggle)
-        self.console_btn.set_size_request(-1, 26)
         self.console_btn.set_valign(Gtk.Align.CENTER)
-        hbtns.pack_start(self.console_btn, False, False, 0)
-        header.pack_end(hbtns, False, False, 0)
-        root.pack_start(header, False, False, 0)
-        self.header = header       # 后台计时模式要整条隐藏，留引用
 
-        # ===== 后台计时模式的极简条 =====
-        # 只在后台模式下显示：一个「恢复界面」按钮 + 一行提示。
-        # 保留这条而把 header/侧栏全藏掉，是为了让窗口能缩到很窄
-        # （GTK 把这些控件的最小宽度算进 WM_NORMAL_HINTS，不藏就缩不下去），
-        # 同时用户仍有地方点回正常界面。
-        bg_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        bg_bar.set_size_request(-1, 30)
-        bg_bar.get_style_context().add_class("header")
-        self.bg_resume_btn = Gtk.Button(label="↩ 恢复界面")
-        self.bg_resume_btn.get_style_context().add_class("btn-header")
-        self.bg_resume_btn.set_tooltip_text("退出后台计时模式，恢复正常窗口")
-        self.bg_resume_btn.connect("clicked", self.on_bg_resume)
-        bg_bar.pack_start(self.bg_resume_btn, False, False, 0)
-        self.bg_hint = Gtk.Label(label="")
-        self.bg_hint.set_xalign(0)
-        self.bg_hint.get_style_context().add_class("lbl-check")
-        bg_bar.pack_start(self.bg_hint, False, False, 0)
-        self.bg_bar = bg_bar
-        root.pack_start(bg_bar, False, False, 0)
-        bg_bar.hide()
+        # 后台计时开关：图标按钮，紧贴最小化按钮左边。
+        # 用 ToggleButton 是为了它有「按下」的视觉状态，一眼看出当前开着。
+        self.bg_btn = self._make_bg_icon_button()
+
+        # pack_end 的规则是新加的往"远离末端"方向排，所以第一个 pack_end
+        # 落在最右边。顺序必须是 bg → console → back，
+        # 最终从左到右：back、console、bg，然后是 GTK 的最小化/最大化/关闭。
+        hb.pack_end(self.bg_btn)
+        hb.pack_end(self.console_btn)
+        hb.pack_end(self.back_btn)
 
         # ===== 主体：左侧 WebView + 右侧控制面板 =====
         main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -1569,7 +1570,50 @@ class WereadApp(Gtk.Application):
     BG_W = 400
     BG_H = 300
 
+    def _make_bg_icon_button(self):
+        """标题栏上的「后台计时」图标按钮（紧贴最小化左边）。"""
+        btn = Gtk.ToggleButton()
+        btn.get_style_context().add_class("bg-toggle")
+        btn.set_tooltip_text(
+            "后台计时：窗口缩成小条并置底，微信照常计时。\n"
+            "微信只在窗口可见时记时长，最小化会让时长停涨；"
+            "用这个模式可以一边干别的边挂着。")
+        # 优先用主题里的时钟图标；主题没装就退回符号，保证按钮一定看得见。
+        img = None
+        try:
+            theme = Gtk.IconTheme.get_default()
+            for name in ("alarm-symbolic", "preferences-system-time-symbolic",
+                         "appointment-soon-symbolic", "alarm"):
+                if theme is not None and theme.has_icon(name):
+                    img = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.BUTTON)
+                    break
+        except Exception as e:
+            print("[BG] 取图标失败:", e, flush=True)
+        if img is not None:
+            btn.add(img)
+        else:
+            btn.set_label("◔")
+            print("[BG] 主题无时钟图标，按钮改用文字符号", flush=True)
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.connect("toggled", self.on_bg_toggled)
+        return btn
+
+    def _bg_ui_sync(self, on):
+        """让标题栏图标和侧栏复选框保持一致，且不来回触发。"""
+        if getattr(self, "_bg_syncing", False):
+            return
+        self._bg_syncing = True
+        try:
+            for w in (getattr(self, "bg_switch", None),
+                      getattr(self, "bg_btn", None)):
+                if w is not None and bool(w.get_active()) != bool(on):
+                    w.set_active(bool(on))
+        finally:
+            self._bg_syncing = False
+
     def on_bg_toggled(self, cb):
+        if getattr(self, "_bg_syncing", False):
+            return       # 是 _bg_ui_sync 在同步状态，不重复执行
         self._set_bg_mode(bool(cb.get_active()), user=True)
 
     def on_bg_resume(self, _btn):
@@ -1583,6 +1627,7 @@ class WereadApp(Gtk.Application):
         win = getattr(self, "win", None)
         if win is None:
             return False
+        self._bg_ui_sync(enable)     # 标题栏图标与侧栏复选框保持一致
         if enable == bool(getattr(self, "_bg_on", False)):
             return False
         if enable:
@@ -1596,10 +1641,17 @@ class WereadApp(Gtk.Application):
             except Exception:
                 self._bg_saved = {}
             self._bg_on = True
-            for widget in (getattr(self, "header", None),
-                           getattr(self, "side", None)):
+            # 标题栏不能整个藏 —— 那是 CSD 标题栏，藏了最小化/关闭按钮也就没了。
+            # 只收起自定义控件，标题换成提示语；图标按钮保留（它就是开关本身）。
+            for widget in (getattr(self, "header_left", None),
+                           getattr(self, "back_btn", None),
+                           getattr(self, "console_btn", None)):
                 if widget is not None:
                     widget.hide()
+            if getattr(self, "header_title", None) is not None:
+                self.header_title.set_text("后台计时中 · 微信照常计时")
+            if getattr(self, "side", None) is not None:
+                self.side.hide()
             # 阅读区的 900px 最小宽度是给正常界面用的；后台模式要能缩到
             # 400 左右，不放开就会带动整个窗口的 WM_NORMAL_HINTS 一起变大。
             if getattr(self, "left_box", None) is not None:
@@ -1609,9 +1661,6 @@ class WereadApp(Gtk.Application):
                 win.resize(1, 1)
             except Exception:
                 pass
-            if getattr(self, "bg_bar", None) is not None:
-                self.bg_hint.set_text("后台计时中 · 微信照常计时")
-                self.bg_bar.show()
             # GTK 会把子控件的最小尺寸写进 WM_NORMAL_HINTS（本机实测 1198x90），
             # 不覆盖的话窗口缩不到 1198 以下，藏不住。
             try:
@@ -1648,10 +1697,13 @@ class WereadApp(Gtk.Application):
                 win.set_geometry_hints(None, Gdk.Geometry(), 0)
             except Exception:
                 pass
-            if getattr(self, "bg_bar", None) is not None:
-                self.bg_bar.hide()
-            if getattr(self, "header", None) is not None:
-                self.header.show()
+            if getattr(self, "header_title", None) is not None:
+                self.header_title.set_text("")
+            for widget in (getattr(self, "header_left", None),
+                           getattr(self, "console_btn", None)):
+                if widget is not None:
+                    widget.show()
+            # back_btn 只在本地书页面出现，交给原有逻辑，这里不动它
             if getattr(self, "left_box", None) is not None:
                 self.left_box.set_size_request(900, -1)
             saved = getattr(self, "_bg_saved", None) or {}
