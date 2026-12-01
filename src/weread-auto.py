@@ -393,6 +393,13 @@ class WereadApp(Gtk.Application):
         # 自定义标题：正常模式留空，后台计时模式显示提示语
         self.header_title = Gtk.Label(label="")
         self.header_title.get_style_context().add_class("header-title")
+        # 后台模式下窗口只有 360px 宽，标题文字如果参与最小宽度计算
+        # 会把窗口撑到 407（实测）。允许省略，宽度就不会反推上去。
+        try:
+            self.header_title.set_ellipsize(3)      # Pango.EllipsizeMode.END
+            self.header_title.set_max_width_chars(12)
+        except Exception:
+            pass
         hb.set_custom_title(self.header_title)
 
         # 左侧灰阶圆角方块（包豪斯几何装饰）
@@ -931,6 +938,37 @@ class WereadApp(Gtk.Application):
             if bool(getattr(self, "cfg", {}).get("bg_mode", False)):
                 GLib.timeout_add(700, self._bg_boot_apply)
         return False   # 不拦截事件，继续正常传播
+
+    def _bg_refit(self):
+        """后台模式：布局稳定后把窗口尺寸再压一次。
+
+        GTK 的几何提示是按子控件的最小尺寸算的，首帧布局完成后会覆盖
+        我们设的 resize 值（实测 360x120 被撑成 407x219）。
+        """
+        if not getattr(self, "_bg_on", False):
+            return False
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            sw, sh = self._workarea_size()
+            w = min(self.BG_W, max(240, sw))
+            h = min(self.BG_H, max(99, sh))
+            cw, ch = win.get_size()
+            print("[BG] 校正前 GTK尺寸=%dx%d 目标=%dx%d" % (cw, ch, w, h), flush=True)
+            # win.resize() 在这里不管用：CSD 窗口下 GTK 认为自己已经是目标尺寸
+            # （get_size 返回 360x120），但 WM 实际给的是 412x219 —— 两者差一圈
+            # 装饰。直接对 Gdk 底层窗口 resize 才能真正压下去。
+            gw = win.get_window()
+            if gw is not None:
+                gw.resize(w, h)
+                gw.move(max(0, sw - w - 8), max(0, sh - h - 8))
+                print("[BG] 已对 Gdk 窗口 resize", flush=True)
+            else:
+                win.resize(w, h)
+        except Exception as e:
+            print("[BG] 二次校正失败:", e, flush=True)
+        return False
 
     def _bg_boot_apply(self):
         """开机进入后台计时模式（延迟到窗口 map 完成后再切）。"""
@@ -1567,8 +1605,17 @@ class WereadApp(Gtk.Application):
     # 实测被最大化浏览器完全覆盖时照样每 30 秒上报 rt=30。
     # 所以这里不最小化，只把窗口缩成小条并置底（keep_below）：
     # 正常用别的程序时它藏在后面看不见，微信那边时长照常累计。
-    BG_W = 400
-    BG_H = 300
+    # 窗口收到的就是「标题栏 + 一条很窄的正文」，而不是只有标题栏。
+    # 原因：微信除了看 document.visibilityState，还看页面的实际可见尺寸。
+    # 实测（窗口高 → 页面视口高 → 微信是否上报）：
+    #   99px  → 1px   → 0 次，完全不计时
+    #   105px → 6px   → 0 次，完全不计时
+    #   120px → 21px  → 每 30 秒 rt=30，正常计时
+    #   150px → 51px  → 正常计时
+    # 所以不能真的只留标题栏：视口被压到几乎为 0 时微信直接不计，
+    # 后台计时就失去意义了。120 是实测能稳定计时的最小窗口高度。
+    BG_W = 360
+    BG_H = 120
 
     def _make_bg_icon_button(self):
         """标题栏上的「后台计时」图标按钮（紧贴最小化左边）。"""
@@ -1649,7 +1696,11 @@ class WereadApp(Gtk.Application):
                 if widget is not None:
                     widget.hide()
             if getattr(self, "header_title", None) is not None:
-                self.header_title.set_text("后台计时中 · 微信照常计时")
+                # 短文本：360px 宽的窗口里放不下长句，tooltip 里给完整说明
+                self.header_title.set_text("后台计时中")
+                self.header_title.set_tooltip_text(
+                    "窗口已缩成小条并置于其他窗口下方，微信照常累计阅读时长。\n"
+                    "点左侧时钟图标可恢复。")
             if getattr(self, "side", None) is not None:
                 self.side.hide()
             # 阅读区的 900px 最小宽度是给正常界面用的；后台模式要能缩到
@@ -1675,11 +1726,14 @@ class WereadApp(Gtk.Application):
             except Exception:
                 pass
             sw, sh = self._workarea_size()
-            w = min(self.BG_W, max(260, sw))
-            h = min(self.BG_H, max(200, sh))
+            w = min(self.BG_W, max(240, sw))
+            h = min(self.BG_H, max(120, sh))
             win.resize(w, h)
             # 贴右下角：任务栏在底部，留 8px 边距不至于被完全压住
             win.move(max(0, sw - w - 8), max(0, sh - h - 8))
+            # GTK 会在首帧布局完成后按子控件最小尺寸再校正一次尺寸
+            # （实测把 120 高撑回 219），所以布局稳定后补一刀。
+            GLib.timeout_add(350, self._bg_refit)
             try:
                 win.set_keep_below(True)
             except Exception as e:
