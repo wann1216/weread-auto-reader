@@ -808,6 +808,12 @@ class WereadApp(Gtk.Application):
                         self._apply_look()
             if changed & (Gdk.WindowState.FULLSCREEN | Gdk.WindowState.MAXIMIZED):
                 self._mask_repaint()
+            # 后台计时模式下不允许被最小化：最小化 = 微信停止计时。
+            # 用 idle 延迟一拍再 deiconify，避免在状态事件回调里直接改状态。
+            if changed & Gdk.WindowState.ICONIFIED and \
+                    bool(st & Gdk.WindowState.ICONIFIED) and \
+                    getattr(self, "_bg_on", False):
+                GLib.idle_add(self._bg_restore_if_iconified)
         except Exception as e:
             print("[WARN] window-state 处理失败:", e, flush=True)
         return False
@@ -939,6 +945,81 @@ class WereadApp(Gtk.Application):
                 GLib.timeout_add(700, self._bg_boot_apply)
         return False   # 不拦截事件，继续正常传播
 
+    def _bg_block_minimize(self, on):
+        """后台计时模式下阻止窗口被最小化。
+
+        最小化会让页面 visibilityState 变成 hidden，微信立刻停止计时
+        —— 那正是后台计时存在的全部意义。实测 UKUI 并不遵守
+        _NET_WM_ALLOWED_ACTIONS 里的 MINIMIZE 位（手动去掉后 xdotool
+        windowminimize 照样生效），所以靠两层：
+
+          1) 任务栏/分页器不显示这个窗口 —— 面板上根本没图标可点；
+          2) window-state-event 兜底 —— Alt+F9 之类的途径真把它最小化了，
+             立刻 deiconify 拉回来。
+
+        退出后台模式时两层都撤销，恢复正常行为。
+        """
+        win = getattr(self, "win", None)
+        if win is None:
+            return
+        try:
+            win.set_skip_taskbar_hint(bool(on))
+            win.set_skip_pager_hint(bool(on))
+            print("[BG] 任务栏隐藏=%s" % bool(on), flush=True)
+        except Exception as e:
+            print("[BG] 设置 skip_taskbar 失败:", e, flush=True)
+
+    def _bg_restore_if_iconified(self):
+        """后台模式下被最小化时立刻拉回来（延迟执行，避开状态事件回调里改状态）。"""
+        if not getattr(self, "_bg_on", False):
+            return False
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            # deiconify() 在 UKUI 下不生效 —— 实测调用后 WM_STATE 仍是 Iconic。
+            # 真正的解法是发 _NET_ACTIVE_WINDOW（等于 `wmctrl -a <id>`），
+            # GTK 里对应的就是 present()。
+            # 注意：窗口带 _NET_WM_STATE_BELOW 时，WM 会拒绝激活请求，
+            # 只回一个 DEMANDS_ATTENTION，状态仍停在 Iconic。
+            # 而且摘置底和发激活之间必须留时间让 WM 处理完属性变更，
+            # 同一轮里连着做会被当成"仍在置底"而拒绝 —— 所以分三步延迟执行。
+            win.set_keep_below(False)
+            GLib.timeout_add(120, self._bg_do_present)
+            # 无论激活成败，最后都把置底补回去
+            GLib.timeout_add(900, self._bg_repin_below)
+            print("[BG] 检测到最小化，开始恢复（后台计时需要窗口可见）", flush=True)
+        except Exception as e:
+            print("[BG] 自动恢复失败:", e, flush=True)
+        return False
+
+    def _bg_do_present(self):
+        """真正发激活请求（延后一拍，等 WM 处理完"取消置底"）。"""
+        if not getattr(self, "_bg_on", False):
+            return False
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            win.deiconify()
+            win.present()
+        except Exception as e:
+            print("[BG] present 失败:", e, flush=True)
+        return False
+
+    def _bg_repin_below(self):
+        """恢复被最小化的窗口后，把置底补回去。"""
+        if not getattr(self, "_bg_on", False):
+            return False
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            win.set_keep_below(True)
+        except Exception:
+            pass
+        return False
+
     def _bg_refit(self):
         """后台模式：布局稳定后把窗口尺寸再压一次。
 
@@ -961,11 +1042,15 @@ class WereadApp(Gtk.Application):
             # 装饰。直接对 Gdk 底层窗口 resize 才能真正压下去。
             gw = win.get_window()
             if gw is not None:
+                # resize 必须走 Gdk：CSD 窗口下 win.resize() 不生效
+                # （get_size 说已是目标值，WM 实际给的大一圈）。
                 gw.resize(w, h)
-                gw.move(max(0, sw - w - 8), max(0, sh - h - 8))
                 print("[BG] 已对 Gdk 窗口 resize", flush=True)
             else:
                 win.resize(w, h)
+            # 但 move 必须走 Gtk：Gdk 的 move 不补偿 CSD 阴影
+            # （_GTK_FRAME_EXTENTS 26,26,23,29），实测会把窗口顶出屏幕右下角。
+            win.move(max(0, sw - w), max(0, sh - h))
         except Exception as e:
             print("[BG] 二次校正失败:", e, flush=True)
         return False
@@ -1688,6 +1773,7 @@ class WereadApp(Gtk.Application):
             except Exception:
                 self._bg_saved = {}
             self._bg_on = True
+            self._bg_block_minimize(True)
             # 标题栏不能整个藏 —— 那是 CSD 标题栏，藏了最小化/关闭按钮也就没了。
             # 只收起自定义控件，标题换成提示语；图标按钮保留（它就是开关本身）。
             for widget in (getattr(self, "header_left", None),
@@ -1729,8 +1815,9 @@ class WereadApp(Gtk.Application):
             w = min(self.BG_W, max(240, sw))
             h = min(self.BG_H, max(120, sh))
             win.resize(w, h)
-            # 贴右下角：任务栏在底部，留 8px 边距不至于被完全压住
-            win.move(max(0, sw - w - 8), max(0, sh - h - 8))
+            # 贴死右下角：右边对齐屏幕右缘、底边贴面板（任务栏）上沿。
+            # sw/sh 是工作区（已扣掉底部 45px 面板），所以 sh - h 正好压在面板上沿。
+            win.move(max(0, sw - w), max(0, sh - h))
             # GTK 会在首帧布局完成后按子控件最小尺寸再校正一次尺寸
             # （实测把 120 高撑回 219），所以布局稳定后补一刀。
             GLib.timeout_add(350, self._bg_refit)
@@ -1742,6 +1829,7 @@ class WereadApp(Gtk.Application):
             print("[BG] 进入后台计时模式 %dx%d" % (w, h), flush=True)
         else:
             self._bg_on = False
+            self._bg_block_minimize(False)
             try:
                 win.set_keep_below(False)
             except Exception:
