@@ -410,6 +410,28 @@ class WereadApp(Gtk.Application):
         hbtns.pack_start(self.console_btn, False, False, 0)
         header.pack_end(hbtns, False, False, 0)
         root.pack_start(header, False, False, 0)
+        self.header = header       # 后台计时模式要整条隐藏，留引用
+
+        # ===== 后台计时模式的极简条 =====
+        # 只在后台模式下显示：一个「恢复界面」按钮 + 一行提示。
+        # 保留这条而把 header/侧栏全藏掉，是为了让窗口能缩到很窄
+        # （GTK 把这些控件的最小宽度算进 WM_NORMAL_HINTS，不藏就缩不下去），
+        # 同时用户仍有地方点回正常界面。
+        bg_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bg_bar.set_size_request(-1, 30)
+        bg_bar.get_style_context().add_class("header")
+        self.bg_resume_btn = Gtk.Button(label="↩ 恢复界面")
+        self.bg_resume_btn.get_style_context().add_class("btn-header")
+        self.bg_resume_btn.set_tooltip_text("退出后台计时模式，恢复正常窗口")
+        self.bg_resume_btn.connect("clicked", self.on_bg_resume)
+        bg_bar.pack_start(self.bg_resume_btn, False, False, 0)
+        self.bg_hint = Gtk.Label(label="")
+        self.bg_hint.set_xalign(0)
+        self.bg_hint.get_style_context().add_class("lbl-check")
+        bg_bar.pack_start(self.bg_hint, False, False, 0)
+        self.bg_bar = bg_bar
+        root.pack_start(bg_bar, False, False, 0)
+        bg_bar.hide()
 
         # ===== 主体：左侧 WebView + 右侧控制面板 =====
         main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
@@ -419,6 +441,7 @@ class WereadApp(Gtk.Application):
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         left.set_hexpand(True)   # 阅读界面吃掉所有剩余宽度
         left.set_size_request(900, -1)
+        self.left_box = left     # 后台计时模式要把这个 900 的宽度下限放开
         # 持久化 WebView：cookie/登录态保存在应用数据目录，重启不丢
         web_data = os.path.join(DATA_DIR, "webdata")
         web_cache = os.path.join(DATA_DIR, "webcache")
@@ -591,6 +614,18 @@ class WereadApp(Gtk.Application):
         self.pure_switch.set_active(bool(self.cfg.get("pure_mode", True)))
         self.pure_switch.connect("toggled", self.on_look_toggled)
         lcard.pack_start(self.pure_switch, False, False, 0)
+
+        # 后台计时：窗口缩成小条并置底，被别的窗口盖住也不影响微信计时。
+        # 微信只在 document.visibilityState==='visible' 时才计阅读时长
+        # （实测：最小化时一次都不上报，可见时每 30 秒上报 rt=30），
+        # 所以想挂机刷时长就不能最小化，只能缩小 + 藏到后面。
+        self.bg_switch = self._make_check("后台计时（小窗置底，微信照常计时）")
+        self.bg_switch.set_tooltip_text(
+            "把窗口缩成小条并置于其他窗口下方。微信只在窗口可见时计时，"
+            "最小化会导致时长不涨，用这个模式可以一边干别的边挂着。")
+        self.bg_switch.set_active(bool(self.cfg.get("bg_mode", False)))
+        self.bg_switch.connect("toggled", self.on_bg_toggled)
+        lcard.pack_start(self.bg_switch, False, False, 0)
 
         # 开机自动运行：勾选后写入 ~/.config/autostart，取消则删除
         self.autostart_switch = self._make_check("开机自动运行（登录后启动）")
@@ -888,7 +923,22 @@ class WereadApp(Gtk.Application):
                 win.resize(nw, nh)
         except Exception as e:
             print("[WARN] 窗口尺寸校正失败:", e, flush=True)
+        # 上次退出时勾着「后台计时」的，这次启动就直接进小窗置底。
+        # 必须等窗口 map 之后再切 —— map 之前 resize/move 会被 WM 丢掉。
+        if not getattr(self, "_bg_boot_done", False):
+            self._bg_boot_done = True
+            if bool(getattr(self, "cfg", {}).get("bg_mode", False)):
+                GLib.timeout_add(700, self._bg_boot_apply)
         return False   # 不拦截事件，继续正常传播
+
+    def _bg_boot_apply(self):
+        """开机进入后台计时模式（延迟到窗口 map 完成后再切）。"""
+        self._bg_on = False      # 先复位，让 _set_bg_mode 能进去
+        try:
+            self._set_bg_mode(True)
+        except Exception as e:
+            print("[BG] 启动应用后台模式失败:", e, flush=True)
+        return False
 
     # ---- 关窗后台运行 / 恢复 / 彻底退出 ----
     def on_win_delete(self, win, event):
@@ -1509,6 +1559,119 @@ class WereadApp(Gtk.Application):
         else:
             print("[AUTOSTART] enabled=%s" % sw.get_active(), flush=True)
 
+    # ---- 后台计时模式 ----
+    # 微信只在 document.visibilityState === 'visible' 时计阅读时长：
+    # 最小化后它一次都不上报（实测 6.5 分钟 0 次，服务端 readingTime 不涨），
+    # 但"窗口被别的窗口盖住"仍然算 visible —— WebKitGTK 在 X11 下不做遮挡检测，
+    # 实测被最大化浏览器完全覆盖时照样每 30 秒上报 rt=30。
+    # 所以这里不最小化，只把窗口缩成小条并置底（keep_below）：
+    # 正常用别的程序时它藏在后面看不见，微信那边时长照常累计。
+    BG_W = 400
+    BG_H = 300
+
+    def on_bg_toggled(self, cb):
+        self._set_bg_mode(bool(cb.get_active()), user=True)
+
+    def on_bg_resume(self, _btn):
+        # 走复选框的 toggled，保证开关状态和实际模式始终一致
+        if getattr(self, "bg_switch", None) is not None:
+            self.bg_switch.set_active(False)
+        else:
+            self._set_bg_mode(False, user=True)
+
+    def _set_bg_mode(self, enable, user=False):
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        if enable == bool(getattr(self, "_bg_on", False)):
+            return False
+        if enable:
+            # 记下原状态，退出时还原
+            try:
+                self._bg_saved = {
+                    "max": bool(win.is_maximized()),
+                    "size": tuple(win.get_size()),
+                    "pos": tuple(win.get_position()),
+                }
+            except Exception:
+                self._bg_saved = {}
+            self._bg_on = True
+            for widget in (getattr(self, "header", None),
+                           getattr(self, "side", None)):
+                if widget is not None:
+                    widget.hide()
+            # 阅读区的 900px 最小宽度是给正常界面用的；后台模式要能缩到
+            # 400 左右，不放开就会带动整个窗口的 WM_NORMAL_HINTS 一起变大。
+            if getattr(self, "left_box", None) is not None:
+                self.left_box.set_size_request(1, -1)
+            # 复位成 1x1 再 resize：WM 对"缩小"请求有时要两次才生效
+            try:
+                win.resize(1, 1)
+            except Exception:
+                pass
+            if getattr(self, "bg_bar", None) is not None:
+                self.bg_hint.set_text("后台计时中 · 微信照常计时")
+                self.bg_bar.show()
+            # GTK 会把子控件的最小尺寸写进 WM_NORMAL_HINTS（本机实测 1198x90），
+            # 不覆盖的话窗口缩不到 1198 以下，藏不住。
+            try:
+                geom = Gdk.Geometry()
+                geom.min_width = 1
+                geom.min_height = 1
+                win.set_geometry_hints(None, geom, Gdk.WindowHints.MIN_SIZE)
+            except Exception as e:
+                print("[BG] 覆盖最小尺寸失败:", e, flush=True)
+            try:
+                win.unmaximize()
+            except Exception:
+                pass
+            sw, sh = self._workarea_size()
+            w = min(self.BG_W, max(260, sw))
+            h = min(self.BG_H, max(200, sh))
+            win.resize(w, h)
+            # 贴右下角：任务栏在底部，留 8px 边距不至于被完全压住
+            win.move(max(0, sw - w - 8), max(0, sh - h - 8))
+            try:
+                win.set_keep_below(True)
+            except Exception as e:
+                print("[BG] 置底失败:", e, flush=True)
+            self._set_status("● 后台计时 · 窗口已缩小置底（微信照常计时）")
+            print("[BG] 进入后台计时模式 %dx%d" % (w, h), flush=True)
+        else:
+            self._bg_on = False
+            try:
+                win.set_keep_below(False)
+            except Exception:
+                pass
+            # 解除最小尺寸覆盖，否则还原不回原大小
+            try:
+                win.set_geometry_hints(None, Gdk.Geometry(), 0)
+            except Exception:
+                pass
+            if getattr(self, "bg_bar", None) is not None:
+                self.bg_bar.hide()
+            if getattr(self, "header", None) is not None:
+                self.header.show()
+            if getattr(self, "left_box", None) is not None:
+                self.left_box.set_size_request(900, -1)
+            saved = getattr(self, "_bg_saved", None) or {}
+            try:
+                if saved.get("max"):
+                    win.maximize()
+                elif saved.get("size"):
+                    win.resize(saved["size"][0], saved["size"][1])
+                    if saved.get("pos"):
+                        win.move(saved["pos"][0], saved["pos"][1])
+            except Exception:
+                pass
+            win.present()
+            self._apply_look()   # 侧栏要不要显示交回「纯阅读模式」决定
+            self._set_status("● 已恢复界面")
+            print("[BG] 退出后台计时模式", flush=True)
+        if user:
+            self._save_cfg()
+        return False
+
     def _apply_look(self):
         light = "true" if (self.light_switch and self.light_switch.get_active()) else "false"
         pure = "true" if (self.pure_switch and self.pure_switch.get_active()) else "false"
@@ -1519,7 +1682,11 @@ class WereadApp(Gtk.Application):
         # 只看 pure 的话侧栏会在全屏下"自己冒出来"（实测复现）。
         if getattr(self, "side", None) is not None:
             fullscreen = bool(getattr(self, "_is_fullscreen", False))
-            if pure == "true" or fullscreen:
+            # 后台计时模式排在最前：它要求侧栏必须藏起来，
+            # 否则 248px 的侧栏会把窗口最小宽度重新撑大，缩不成小条。
+            if getattr(self, "_bg_on", False):
+                self.side.hide()
+            elif pure == "true" or fullscreen:
                 self.side.hide()
             else:
                 self.side.show()
@@ -1550,6 +1717,7 @@ class WereadApp(Gtk.Application):
             "time_end": self.time_end.get_text().strip() if self.time_end else "22:00",
             "light_theme": bool(self.light_switch and self.light_switch.get_active()),
             "pure_mode": bool(self.pure_switch and self.pure_switch.get_active()),
+            "bg_mode": bool(getattr(self, "_bg_on", False)),
         }
         self.cfg = cfg
         save_config(cfg)
