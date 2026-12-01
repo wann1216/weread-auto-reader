@@ -1804,6 +1804,17 @@ class WereadApp(Gtk.Application):
                 self._bg_saved = {}
             self._bg_on = True
             self._bg_block_minimize(True)
+            # 直接把标题栏的最小化按钮去掉。
+            # 这是最彻底的一层：那个 — 按钮是 Gtk.HeaderBar 自己画的，
+            # 点击由 GTK 内部处理，去点它比事后拦截可靠得多。
+            # decoration_layout 语法是「左侧:右侧」，只留 close 即可。
+            try:
+                hb = getattr(self, "header", None)
+                if hb is not None:
+                    hb.set_decoration_layout(":close")
+                    print("[BG] 标题栏已去掉最小化按钮", flush=True)
+            except Exception as e:
+                print("[BG] 去掉最小化按钮失败:", e, flush=True)
             # 标题栏不能整个藏 —— 那是 CSD 标题栏，藏了最小化/关闭按钮也就没了。
             # 只收起自定义控件，标题换成提示语；图标按钮保留（它就是开关本身）。
             for widget in (getattr(self, "header_left", None),
@@ -1858,6 +1869,12 @@ class WereadApp(Gtk.Application):
         else:
             self._bg_on = False
             self._bg_block_minimize(False)
+            try:
+                hb = getattr(self, "header", None)
+                if hb is not None:
+                    hb.set_decoration_layout(":minimize,maximize,close")
+            except Exception:
+                pass
             try:
                 win.set_keep_below(False)
             except Exception:
