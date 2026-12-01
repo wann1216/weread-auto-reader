@@ -1731,8 +1731,14 @@ class WereadApp(Gtk.Application):
                 elif not d.get("autoPilot") and not d.get("running"):
                     self._set_status("● 手动模式（未开无人值守）")
                 elif d.get("running"):
-                    self._set_status("● 自动阅读中（每 %ss 一页）" %
-                                     (d.get("seconds") or self.interval))
+                    # 窗口在后台时微信不计时长（实测完全不涨），必须明说，
+                    # 否则用户会以为时长在涨、手机端却对不上。
+                    if not d.get("visible", True):
+                        self._set_status("● 窗口在后台 · 微信不计时长（每 %ss 一页）" %
+                                         (d.get("seconds") or self.interval))
+                    else:
+                        self._set_status("● 自动阅读中（每 %ss 一页）" %
+                                         (d.get("seconds") or self.interval))
                 elif (d.get("reader") and d.get("autoPilot") and
                       not d.get("manualPause") and
                       d.get("rs") == "complete"):
@@ -1755,9 +1761,15 @@ class WereadApp(Gtk.Application):
 
                 # ---- 阅读时长统计（只记当天）----
                 # 只认"真的在翻页"的状态：暂停、停止、时段外、换书、页面没加载完都不计。
+                # 还要页面可见：微信自己的计时只发生在 visible 状态，
+                # 窗口最小化后它一次都不上报（实测窗口隐藏 6.5 分钟，read 上报 0 次、
+                # 服务端 readingTime 不涨；窗口可见时每 30 秒上报 rt=30）。
+                # 所以窗口在后台时按墙钟累加出来的时长微信根本不认，
+                # 必须和它对齐，否则界面显示会虚高好几倍。
                 if self.stats is not None:
                     active = bool(d.get("running")) and not d.get("manualPause") \
-                        and not d.get("halted") and not d.get("switching")
+                        and not d.get("halted") and not d.get("switching") \
+                        and d.get("visible", True)
                     try:
                         self.stats.tick(active)
                     except Exception as e:

@@ -1633,6 +1633,9 @@
       autoPilot: S.autoPilot, reader: isReaderPage(),
       rs: document.readyState, halted: S.halted || S.hardStop,
       manualPause: S.manualPause, switching: S.switching,
+      // 页面是否可见。微信自己只在 visible 时计阅读时长（实测：窗口最小化时
+      // 一次都不上报，窗口可见时每 30 秒上报一次 rt=30），宿主统计要和它对齐。
+      visible: document.visibilityState === 'visible',
       ready: true
     });
   }
