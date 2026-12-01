@@ -874,7 +874,7 @@
     setTimeout(function () {
       if (gen !== S.gen || S.halted) { S.switching = false; return; }
       window.location.href = url || 'https://weread.qq.com/';
-      setTimeout(function () { S.switching = false; S.stuck = 0; }, 4000);
+      setTimeout(function () { S.switching = false; S.stuck = 0; S.blankFlip = 0; }, 4000);
     }, 300);
     return true;
   }
@@ -895,6 +895,7 @@
     }
     if (S.switching) return;
     S.switching = true;
+    S.blankFlip = 0;                          // 别把上一本末页的计数带到新书
     try { markTriedCurrent(); } catch (e) {}   // 读完的这本别再选回来
     log('本书读完，回首页按「猜你喜欢」顺序换下一本');
     pickPendingSet(true);              // 首页加载后由 autoFindBook 挑下一本（从左到右）
@@ -937,9 +938,17 @@
 
   // 是否在书籍详情页（有书目信息 + 「阅读」按钮）
   function isBookDetailPage() {
+    var inReaderRoute = /\/web\/reader\//.test(location.href || '');
     // reader 路由 + canvas 正文 = 一定是正文页，不是详情页
-    if (/\/web\/reader\//.test(location.href || '') && canvasFingerprint()) return false;
+    if (inReaderRoute && canvasFingerprint()) return false;
     var body = bodyText();
+    // 全书末页同样带「微信读书推荐值」和「加入书架」，而正文画在 canvas 上、
+    // 容器里几乎没有 <p>，会被下面的判据误判成"书籍详情页" → 读完永远判不出来，
+    // 卡在末页空翻。结束标记是读完页独有的，直接排除。
+    if (/全书完|全书完结|本书已读完|已读完本书|读完本书/.test(body)) return false;
+    // reader 路由下带翻页控件的一定是正文页：详情页没有「上一页/下一页」。
+    // canvas 指纹取不到时（画布被跨域污染，getImageData 抛异常）靠这条兜底。
+    if (inReaderRoute && pageTurnCount() > 0) return false;
     // 判据必须是详情页专有标志。不能用"万字/人点评"：首页推荐卡片常显示
     // "12.5万字"、"3.2万人点评"，会让首页被当成详情页，点到首页的
     // 「继续阅读」又回到旧书。
@@ -1088,6 +1097,31 @@
     S.timer = setTimeout(function () { tick(); }, d * 1000);
   }
 
+  function doFlip() {
+    _cvCache.at = 0; _cvCache.fp = '';       // 取翻页前的真值，不吃缓存
+    var before = canvasFingerprint();
+    try { flip(); } catch (e) { return; }
+    // 全书末页：翻页动作照发了但画面纹丝不动。末页常常连 DOM 文本都取不到
+    // （正文画在 canvas 上，body.innerText 只剩百来字），结束标记检测不到，
+    // 于是既判不出读完、又永远翻不动 —— 表现为停在「全书完」干等。
+    // 这里用像素指纹兜底：翻页前后完全一致就累积 blankFlip，连续 3 次算读完。
+    if (before) {
+      var gen0 = S.gen;
+      setTimeout(function () {
+        // 期间换书/停止过，这次比对无意义
+        if (gen0 !== S.gen || S.halted || S.switching) return;
+        try {
+          // canvasFingerprint 有 1.5s 缓存，这里必须强制重算，
+          // 否则取到的就是翻页前的旧值，比对恒等 → 每本书都会被判成读完。
+          _cvCache.at = 0; _cvCache.fp = '';
+          var after = canvasFingerprint();
+          if (after && after === before) S.blankFlip = (S.blankFlip || 0) + 1;
+          else S.blankFlip = 0;
+        } catch (e) {}
+      }, 900);
+    }
+  }
+
   function tick() {
     S.nextAt = 0;   // 已执行本轮（宿主/定时器先到者执行，另一个因 nextAt=0 失效）
     try { markCurBook(); } catch (e) {}   // 记住在读的书，供换书时排除
@@ -1098,6 +1132,15 @@
     // 注意必须重新排程 —— 旧代码这里裸 return，定时器已执行完不再有下一个，
     // S.running 仍为 true 使 watchdog 不会重启，翻页链就此静默断掉。
     if (S.switching) { schedule(); return; }
+    // 翻页点了但画面连续多轮纹丝不动 → 已到全书末页。
+    // 放在快照判定之前：末页的 DOM 文本往往不足以让 isFinished 得出结论。
+    if ((S.blankFlip || 0) >= 3 && document.readyState === 'complete'
+        && !isBookDetailPage()) {
+      log('翻页后画面连续 ' + S.blankFlip + ' 轮无变化 → 判定已到全书末页');
+      S.blankFlip = 0;
+      nextBook();
+      return;
+    }
     var cur = snap();
     // 快照异常（正文还没渲染出来，如翻页动画中/加载慢）：跳过本次判定，
     // 下次 tick 再来，不累计 stuck（防止误判读完跳走）
@@ -1110,7 +1153,7 @@
       // canvas 渲染模式下 raw 永远很短，但页面确实有正文 → 照样翻页
       var hasCanvas = false;
       try { hasCanvas = document.querySelectorAll('canvas').length > 0; } catch (e) {}
-      if ((raw.length >= 30 || hasCanvas) && S.pages < 5000) { flip(); }
+      if ((raw.length >= 30 || hasCanvas) && S.pages < 5000) { doFlip(); }
       schedule(); return;
     }
     if (isFinished(cur)) {
@@ -1118,7 +1161,7 @@
       return;
     }
     S.lastSnap = cur;
-    flip();
+    doFlip();
     schedule();  // 每次翻页后重新调度，间隔有变化
   }
 
@@ -1510,7 +1553,7 @@
   function freshStart() {
     clearHalt();
     S.manualPause = false;
-    S.pages = 0; S.stuck = 0; S.lastSnap = '';
+    S.pages = 0; S.stuck = 0; S.lastSnap = ''; S.blankFlip = 0;
     log('新会话启动：清除上次停止标记，准备自动阅读');
     watchdog();
   }
@@ -1523,6 +1566,7 @@
     if (typeof sec === 'number' && sec > 0) S.seconds = sec;
     if (S.running) return;
     S.running = true;
+    S.blankFlip = 0;
     S.bookTitle = title();
     log('开始自动阅读，基准间隔 ' + S.seconds + 's（±3s 波动）');
     schedule();
@@ -1563,7 +1607,7 @@
     S.gen++;                // 作废已排队但还没执行的跳转
     S.switching = false;
     pause();
-    S.pages = 0; S.stuck = 0; S.lastSnap = '';
+    S.pages = 0; S.stuck = 0; S.lastSnap = ''; S.blankFlip = 0;
     // 持久化：页面重载/重新注入脚本后仍保持停止，避免又自动跳走影响扫码登录
     try { localStorage.setItem('__wr_halted', '1'); } catch (e) {}
     log('已停止（自动跳转全部关闭，可正常扫码登录）');
@@ -1581,7 +1625,7 @@
   function status() {
     return JSON.stringify({
       running: S.running, seconds: S.seconds, pages: S.pages,
-      title: S.bookTitle || title(), stuck: S.stuck,
+      title: S.bookTitle || title(), stuck: S.stuck, blankFlip: S.blankFlip || 0,
       // winActive 实时计算：不能依赖 watchdog 缓存的 S.winActive，
       // 因为登录页/暂停时 watchdog 会提前 return，缓存值可能永远是 null（显示"时段外"）
       winEnabled: S.winEnabled, winActive: inTimeWindow(),
