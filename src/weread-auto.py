@@ -993,6 +993,22 @@ class WereadApp(Gtk.Application):
             print("[BG] 自动恢复失败:", e, flush=True)
         return False
 
+    # CSD 阴影宽度（左, 右, 上, 下）。GTK3 的 CSD 窗口会在内容外画一圈
+    # 投影，_GTK_FRAME_EXTENTS 就是这个值 —— 本机实测 26,26,23,29。
+    # GTK3 没有读取它的 API（get_frame_extents_impl 是 GTK4 的），
+    # 而为了这一件事去 fork xprop / 调 Xlib 都不划算，
+    # 直接按 gtk3 默认主题的值写死，取不到也无所谓（退化成 0 只是差一两像素）。
+    BG_SHADOW = (26, 26, 23, 29)
+
+    def _bg_shadow_extents(self, win):
+        """返回 CSD 阴影的 (左, 右, 上, 下)。"""
+        try:
+            if win is not None and not win.get_decorated():
+                return 0, 0, 0, 0     # 无装饰时没有阴影
+        except Exception:
+            pass
+        return self.BG_SHADOW
+
     def _bg_do_present(self):
         """真正发激活请求（延后一拍，等 WM 处理完"取消置底"）。"""
         if not getattr(self, "_bg_on", False):
@@ -1040,17 +1056,31 @@ class WereadApp(Gtk.Application):
             # win.resize() 在这里不管用：CSD 窗口下 GTK 认为自己已经是目标尺寸
             # （get_size 返回 360x120），但 WM 实际给的是 412x219 —— 两者差一圈
             # 装饰。直接对 Gdk 底层窗口 resize 才能真正压下去。
+            # CSD 阴影补偿。
+            # _GTK_FRAME_EXTENTS 是 (左, 右, 上, 下) 的阴影宽度，
+            # GTK 里窗口的「尺寸」包含这圈阴影，但可见内容只有中间一块。
+            # 实测 360x120 + 阴影(26,26,23,29) 的内容区右边界在 1893、
+            # 底边界在 1004 —— 离屏幕右缘差 27px、离面板差 31px。
+            # 所以要让「内容」贴死右下角，得把窗口整体往右下多推一个阴影宽度，
+            # 并把尺寸加大同样数值。
+            el, er, et, eb = self._bg_shadow_extents(win)
             gw = win.get_window()
             if gw is not None:
                 # resize 必须走 Gdk：CSD 窗口下 win.resize() 不生效
                 # （get_size 说已是目标值，WM 实际给的大一圈）。
-                gw.resize(w, h)
-                print("[BG] 已对 Gdk 窗口 resize", flush=True)
+                gw.resize(w + el + er, h + et + eb)
+                # 必须紧跟一次 move：resize 会让 WM 重新摆位置，
+                # 之前 move 的坐标会被丢掉。
+                gw.move(max(0, sw - w - el), max(0, sh - h - et))
+                print("[BG] resize %dx%d + move (%d,%d)（阴影 %d,%d,%d,%d）"
+                      % (w + el + er, h + et + eb, sw - w - el, sh - h - et,
+                         el, er, et, eb), flush=True)
             else:
-                win.resize(w, h)
-            # 但 move 必须走 Gtk：Gdk 的 move 不补偿 CSD 阴影
-            # （_GTK_FRAME_EXTENTS 26,26,23,29），实测会把窗口顶出屏幕右下角。
-            win.move(max(0, sw - w), max(0, sh - h))
+                win.resize(w + el + er, h + et + eb)
+            # 位置已经在上面的 gw.move 里做了，这里不再重复 move：
+            # Gtk 的 win.move 会额外补偿一次阴影，叠加使用会偏移两倍。
+            # 坐标推导（写在 gw.move 那行）：
+            #   外框右下角要落在 (sw+er, sh+eb)，溢出的阴影被屏幕裁掉不可见。
         except Exception as e:
             print("[BG] 二次校正失败:", e, flush=True)
         return False
@@ -1815,11 +1845,9 @@ class WereadApp(Gtk.Application):
             w = min(self.BG_W, max(240, sw))
             h = min(self.BG_H, max(120, sh))
             win.resize(w, h)
-            # 贴死右下角：右边对齐屏幕右缘、底边贴面板（任务栏）上沿。
-            # sw/sh 是工作区（已扣掉底部 45px 面板），所以 sh - h 正好压在面板上沿。
-            win.move(max(0, sw - w), max(0, sh - h))
-            # GTK 会在首帧布局完成后按子控件最小尺寸再校正一次尺寸
-            # （实测把 120 高撑回 219），所以布局稳定后补一刀。
+            # 这里只做一个粗略摆放；精确定位（含 CSD 阴影补偿）统一交给
+            # _bg_refit —— 它要等 GTK 首帧布局完成，否则算出来的尺寸和
+            # 位置会被 GTK 按子控件最小尺寸重排掉（实测 120 高被撑回 219）。
             GLib.timeout_add(350, self._bg_refit)
             try:
                 win.set_keep_below(True)
