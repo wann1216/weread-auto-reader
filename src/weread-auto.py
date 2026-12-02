@@ -261,6 +261,44 @@ def showing_desktop():
         return None
 
 
+def window_iconified(win):
+    """判断窗口是否被最小化（WM_STATE == Iconic）。
+
+    **不能用 Gdk.Window.get_state()**：实测 GTK3 下它返回的是 GDK
+    内部缓存，iconify() 之后仍是旧值，不反映 WM 的真实状态。
+    WM_STATE 是 ICCCM 标准属性、由窗口管理器写入：
+        0 = Withdrawn，1 = Normal，3 = Iconic
+    所以判断是否最小化就看它是不是 3。
+    """
+    ctx = _x11()
+    if not ctx.get("ready"):
+        return False
+    try:
+        gw = win.get_window()
+        if gw is None:
+            return False
+        xid = gw.get_xid()
+        lib, dpy = ctx["lib"], ctx["dpy"]
+        c_ulong, c_int, c_void_p = ctx["c_ulong"], ctx["c_int"], ctx["c_void_p"]
+        POINTER, byref, ctypes = ctx["POINTER"], ctx["byref"], ctx["ctypes"]
+        atom = lib.XInternAtom(dpy, b"WM_STATE", 1)     # only_if_exists
+        if not atom:
+            return False
+        t, f, n, b = c_ulong(), c_int(), c_ulong(), c_ulong()
+        prop = c_void_p()
+        # req_type=0 表示 AnyPropertyType；长度取 2 个 CARDINAL 就够
+        r = lib.XGetWindowProperty(dpy, xid, atom, 0, 2, 0, 0,
+                                   byref(t), byref(f), byref(n), byref(b),
+                                   byref(prop))
+        if r != 0 or not prop or n.value == 0:
+            return False
+        state = ctypes.cast(prop, POINTER(c_ulong))[0]
+        lib.XFree(prop)
+        return state == 3            # 3 = IconicState
+    except Exception:
+        return False
+
+
 CSS = """
 /* 圆角方形 + 灰白极简 */
 .window { background-color: #FAFAFA; }
@@ -1073,17 +1111,18 @@ class WereadApp(Gtk.Application):
             print("[BG] 自动恢复失败:", e, flush=True)
         return False
 
-    # ---- 「显示桌面」时保证小窗不被遮住 ----
-    # 后台计时的小窗是 keep_below（置底），平时藏在别的窗口后面。
-    # 但用户点「显示桌面」时别的窗口都撤了，这小窗会因为仍在置底
-    # 被随后弹出的东西盖住，看着像"消失了"。这里每秒看一眼
-    # _NET_SHOWING_DESKTOP，正在显示桌面就临时置顶，恢复后再置回置底。
+    # ---- 后台模式下绝不允许被最小化 ----
+    # 用户要求：窗口可以被其他窗口覆盖（z-order 不管），
+    # 但**绝对不能最小化到任务栏** —— 尤其是点「显示桌面」那一刻，
+    # WM 会批量把窗口设成 Iconic，后台计时会因此中断。
+    # 这里每秒兜底检查一次，发现被最小化就立刻拉回。
+    # 不做置顶（keep_above）：用户明确说可以被覆盖，抢最前反而碍事。
     # 轮询只在后台模式下开，退出即停，正常阅读时不浪费。
     def _bg_start_desktop_watch(self):
         if getattr(self, "_bg_desktop_watch", None) is not None:
             return
         self._bg_desktop_watch = GLib.timeout_add_seconds(1, self._bg_check_desktop)
-        print("[BG] 已开启「显示桌面」检测（每秒 1 次，后台模式专用）", flush=True)
+        print("[BG] 已开启防最小化检测（每秒 1 次，后台模式专用）", flush=True)
 
     def _bg_stop_desktop_watch(self):
         wid = getattr(self, "_bg_desktop_watch", None)
@@ -1095,7 +1134,15 @@ class WereadApp(Gtk.Application):
             self._bg_desktop_watch = None
 
     def _bg_check_desktop(self):
-        """显示桌面时置顶，平时置底。返回 False 停止轮询。"""
+        """每秒检查一次，确保窗口不被最小化。返回 False 停止轮询。
+
+        显示桌面时 WM 会批量最小化窗口，最容易中招；Alt+F9 之类的途径
+        也会。这里兜底拉回 —— 用户要求「绝对不能最小化到任务栏」。
+
+        **刻意不置顶**：用户明确说「可以被其他窗口覆盖」，
+        所以 z-order 保持置底（keep_below），只保证不被最小化，
+        不抢最前面。
+        """
         if not getattr(self, "_bg_on", False):
             self._bg_desktop_watch = None
             return False
@@ -1103,15 +1150,12 @@ class WereadApp(Gtk.Application):
         if win is None:
             return True
         try:
-            showing = showing_desktop()
-            if showing:
-                # 显示桌面：拉到最前，保证看得见、微信照常计时
-                win.set_keep_below(False)
-                win.set_keep_above(True)
-            else:
-                # 平时：置底，藏在其他窗口后面不打扰干活
-                win.set_keep_above(False)
-                win.set_keep_below(True)
+            # 用 WM_STATE 判断（Gdk.Window.get_state() 不可靠，见函数注释）
+            if window_iconified(win):
+                why = "显示桌面中" if showing_desktop() else "其他途径"
+                print("[BG] 窗口被最小化（%s）→ 拉回，不允许缩到任务栏" % why,
+                      flush=True)
+                self._bg_restore_if_iconified()
         except Exception:
             pass
         return True
