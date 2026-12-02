@@ -182,6 +182,85 @@ def import_book(src_path):
 
 
 # ---------- 包豪斯 CSS ----------
+# ---- 判断是否处于「显示桌面」状态 ----
+# 后台计时模式要保证窗口不被遮住（被遮住=用户看不见，也怕误以为没在计时），
+# 「显示桌面」时尤其要拉到最前。判断依据是根窗口的 _NET_SHOWING_DESKTOP。
+#
+# 为什么用 ctypes 直调 Xlib，而不是别的办法：
+#   * Gdk.property_get 在 PyGObject 里签名不兼容，传参直接 TypeError；
+#   * subprocess 调 xprop 每秒 fork 一次，且 flatpak 沙箱里未必有 xprop；
+#   * 后台模式下每秒轮询一次，必须无 fork、零外部依赖。
+# 只读一个 CARDINAL 属性；任何异常都退化成 None（"读不到"），
+# 调用方按「不在显示桌面」处理，绝不影响阅读主流程。
+_X11 = {"ready": False}
+
+
+def _x11():
+    """懒加载 Xlib 绑定。装静默错误处理器，BadAtom 之类不会中断进程。"""
+    if _X11.get("ready"):
+        return _X11
+    try:
+        import ctypes
+        import ctypes.util
+        from ctypes import c_int, c_ulong, c_long, c_void_p, POINTER, CFUNCTYPE, byref
+        lib = ctypes.CDLL(ctypes.util.find_library("X11"))
+        lib.XOpenDisplay.restype = c_void_p
+        lib.XDefaultRootWindow.restype = c_ulong
+        lib.XDefaultRootWindow.argtypes = [c_void_p]
+        lib.XInternAtom.restype = c_ulong
+        lib.XInternAtom.argtypes = [c_void_p, ctypes.c_char_p, c_int]
+        lib.XGetWindowProperty.restype = c_int
+        lib.XGetWindowProperty.argtypes = [
+            c_void_p, c_ulong, c_ulong, c_long, c_long,
+            c_int, c_ulong, POINTER(c_ulong), POINTER(c_int),
+            POINTER(c_ulong), POINTER(c_ulong), POINTER(c_void_p)]
+        lib.XFree.argtypes = [c_void_p]
+        # X11 默认错误处理器遇到 BadAtom/坏窗口会打印并终止进程；
+        # 这里换成空实现，出错只静默返回，不影响自动阅读。
+        XERR = CFUNCTYPE(c_int, c_void_p, c_void_p)
+        lib.XSetErrorHandler.argtypes = [XERR]
+        _X11["err"] = XERR(lambda dpy, ev: 0)   # 必须留住引用，否则被 GC 回收
+        lib.XSetErrorHandler(_X11["err"])
+        dpy = lib.XOpenDisplay(None)
+        if not dpy:
+            raise RuntimeError("XOpenDisplay failed")
+        _X11.update(lib=lib, dpy=dpy, root=lib.XDefaultRootWindow(dpy),
+                    ctypes=ctypes, c_ulong=c_ulong, c_int=c_int,
+                    c_void_p=c_void_p, POINTER=POINTER, byref=byref, ready=True)
+    except Exception as _e:
+        print("[X11] 绑定失败，显示桌面检测不可用:", _e, flush=True)
+        _X11["ready"] = False
+    return _X11
+
+
+def showing_desktop():
+    """True=正在显示桌面，False=不在，None=读不到（无 WM / 出错）。"""
+    ctx = _x11()
+    if not ctx.get("ready"):
+        return None
+    try:
+        lib, dpy, root = ctx["lib"], ctx["dpy"], ctx["root"]
+        c_ulong, c_int, c_void_p = ctx["c_ulong"], ctx["c_int"], ctx["c_void_p"]
+        POINTER, byref, ctypes = ctx["POINTER"], ctx["byref"], ctx["ctypes"]
+        # only_if_exists=1：属性不存在时返回 0，不会创建、不会报错
+        atom = lib.XInternAtom(dpy, b"_NET_SHOWING_DESKTOP", 1)
+        if not atom:
+            return None
+        t, f, n, b = c_ulong(), c_int(), c_ulong(), c_ulong()
+        prop = c_void_p()
+        r = lib.XGetWindowProperty(dpy, root, atom, 0, 4, 0, 0,
+                                   byref(t), byref(f), byref(n), byref(b),
+                                   byref(prop))
+        if r != 0 or not prop or n.value == 0:
+            return None
+        # X11 的 format=32 每个元素仍按 unsigned long 返回（见 XGetWindowProperty 手册）
+        val = ctypes.cast(prop, POINTER(c_ulong))[0]
+        lib.XFree(prop)
+        return bool(val)
+    except Exception:
+        return None
+
+
 CSS = """
 /* 圆角方形 + 灰白极简 */
 .window { background-color: #FAFAFA; }
@@ -993,6 +1072,49 @@ class WereadApp(Gtk.Application):
         except Exception as e:
             print("[BG] 自动恢复失败:", e, flush=True)
         return False
+
+    # ---- 「显示桌面」时保证小窗不被遮住 ----
+    # 后台计时的小窗是 keep_below（置底），平时藏在别的窗口后面。
+    # 但用户点「显示桌面」时别的窗口都撤了，这小窗会因为仍在置底
+    # 被随后弹出的东西盖住，看着像"消失了"。这里每秒看一眼
+    # _NET_SHOWING_DESKTOP，正在显示桌面就临时置顶，恢复后再置回置底。
+    # 轮询只在后台模式下开，退出即停，正常阅读时不浪费。
+    def _bg_start_desktop_watch(self):
+        if getattr(self, "_bg_desktop_watch", None) is not None:
+            return
+        self._bg_desktop_watch = GLib.timeout_add_seconds(1, self._bg_check_desktop)
+        print("[BG] 已开启「显示桌面」检测（每秒 1 次，后台模式专用）", flush=True)
+
+    def _bg_stop_desktop_watch(self):
+        wid = getattr(self, "_bg_desktop_watch", None)
+        if wid is not None:
+            try:
+                GLib.source_remove(wid)
+            except Exception:
+                pass
+            self._bg_desktop_watch = None
+
+    def _bg_check_desktop(self):
+        """显示桌面时置顶，平时置底。返回 False 停止轮询。"""
+        if not getattr(self, "_bg_on", False):
+            self._bg_desktop_watch = None
+            return False
+        win = getattr(self, "win", None)
+        if win is None:
+            return True
+        try:
+            showing = showing_desktop()
+            if showing:
+                # 显示桌面：拉到最前，保证看得见、微信照常计时
+                win.set_keep_below(False)
+                win.set_keep_above(True)
+            else:
+                # 平时：置底，藏在其他窗口后面不打扰干活
+                win.set_keep_above(False)
+                win.set_keep_below(True)
+        except Exception:
+            pass
+        return True
 
     # CSD 阴影宽度（左, 右, 上, 下）。GTK3 的 CSD 窗口会在内容外画一圈
     # 投影，_GTK_FRAME_EXTENTS 就是这个值 —— 本机实测 26,26,23,29。
@@ -1935,10 +2057,12 @@ class WereadApp(Gtk.Application):
                 win.set_keep_below(True)
             except Exception as e:
                 print("[BG] 置底失败:", e, flush=True)
+            self._bg_start_desktop_watch()
             self._set_status("● 后台计时 · 窗口已缩小置底（微信照常计时）")
             print("[BG] 进入后台计时模式 %dx%d" % (w, h), flush=True)
         else:
             self._bg_on = False
+            self._bg_stop_desktop_watch()
             self._bg_block_minimize(False)
             try:
                 hb = getattr(self, "header", None)
