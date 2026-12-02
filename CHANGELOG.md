@@ -2,6 +2,39 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-02
+
+「⤓ 后台阅读」改走系统托盘，不再在任务栏留图标。
+
+### 变更
+
+- **「⤓ 后台阅读」从 `iconify()` 改为 `withdraw()`**：窗口从任务栏完全消失，
+  只留系统托盘图标（单击恢复/隐藏，右键菜单：显示窗口 / 彻底退出）。
+  **计时行为不变**——仍然只翻页不计时（要攒时长仍用「后台计时」模式）。
+
+### 新增
+
+- **系统托盘图标**（`Gtk.StatusIcon`）：单击 = 恢复/隐藏切换，右键 = 菜单
+- `do_activate` 里初始化托盘；`_restore_window()` 增加从 withdraw 状态拉回的 `gw.show()`
+
+### 为什么不用 `SKIP_TASKBAR`
+
+排查 UKUI panel 的插件后确认：
+
+| 组件 | 行为 |
+|---|---|
+| `_NET_WM_STATE_SKIP_TASKBAR` | **`libtaskbar.so` 完全不读**，设了没用 |
+| `panel.conf` 的 `hideApp=` | 是 `libstatusnotifier.so` 读的，控制**托盘**，不管任务栏 |
+| `_NET_WM_WINDOW_TYPE` 改 UTILITY | 实测也无效（`acceptWindow()` 走 `windowType`，但不按这个过滤） |
+
+唯一有效的是 **`Gdk.Window.withdraw()`**（X 层 unmap）——实测 `xdotool windowunmap`
+后任务栏图标立刻消失。注意 `Gtk.Window` **没有** `withdraw()`，必须走 `Gdk.Window`。
+
+### 顺带修正一处旧结论
+
+代码注释里写「`Gtk.Application` 在最后一个窗口消失后会自动退出，`hold()` 也拦不住」。
+实测用 Xvfb 验证：**`hold()` 能拦住**，前提是配 `withdraw()` 而不是 `hide()`。
+
 ## [1.1.0] - 2026-12-01
 
 修掉两个直接影响使用的问题（读完卡死、时长虚高），并新增「后台计时」模式。

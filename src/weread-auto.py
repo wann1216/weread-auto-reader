@@ -365,6 +365,7 @@ class WereadApp(Gtk.Application):
             win.set_icon_name("accessories-text-editor")
         except Exception:
             pass
+        self._init_tray()
 
         # 加载 CSS
         css_provider = Gtk.CssProvider()
@@ -1108,15 +1109,82 @@ class WereadApp(Gtk.Application):
         return True   # 阻止 GTK 默认销毁（quit_app 负责收尾）
 
     def _on_bg_read_clicked(self, btn):
-        """「后台阅读」：最小化窗口，后台继续自动翻页（原点X行为）。"""
+        """「后台阅读」：窗口从任务栏消失，退到系统托盘，后台继续翻页。
+
+        用 withdraw()（X 层 unmap）而不是 iconify()。UKUI 的任务栏插件
+        （libtaskbar.so）根本不读 _NET_WM_STATE_SKIP_TASKBAR，只认窗口的
+        map 状态 —— iconify 仍会在任务栏留图标，withdraw 才真正退出。
+        实测 xdotool windowunmap 后任务栏图标立刻消失。
+        """
+        self._hide_to_tray()
+
+    # ---- 系统托盘 ----
+    def _init_tray(self):
+        """建系统托盘图标。单击=恢复/隐藏切换，右键=菜单（退出）。
+
+        用 Gtk.StatusIcon（legacy XEmbed 托盘），因为系统里没有
+        AppIndicator3/AyatanaAppIndicator3（都不可用），flatpak 运行时
+        里也没有。UKUI panel 的 statusnotifier 插件两种托盘都收。
+        """
+        if getattr(self, "tray", None) is not None:
+            return
         try:
-            if self.win is not None:
-                self.win.iconify()
-            self._set_render_priority(False)
-            print("[WRBG] 手动转入后台继续自动阅读（任务栏可恢复，回来按 Q 退出）",
-                  flush=True)
+            self.tray = Gtk.StatusIcon()
         except Exception as e:
-            print("[WRBG] 后台阅读失败: %r" % (e,), flush=True)
+            print("[WRBG] 托盘创建失败: %r（不影响主功能）" % (e,), flush=True)
+            self.tray = None
+            return
+        # 图标沿用窗口图标，保持视觉一致
+        try:
+            self.tray.set_from_icon_name("accessories-text-editor")
+        except Exception:
+            try:
+                self.tray.set_from_stock(Gtk.STOCK_INFO)
+            except Exception:
+                pass
+        self.tray.set_tooltip_text("微信读书 · 自动阅读\n单击：恢复/隐藏窗口")
+        self.tray.set_visible(True)
+        self.tray.connect("activate", self._on_tray_activate)
+        self.tray.connect("popup-menu", self._on_tray_menu)
+        print("[WRBG] 托盘图标已就绪", flush=True)
+
+    def _hide_to_tray(self):
+        """窗口从任务栏消失，只剩托盘图标；阅读继续跑。"""
+        try:
+            win = getattr(self, "win", None)
+            if win is None:
+                return
+            gw = win.get_window()
+            if gw is not None:
+                gw.withdraw()      # X 层 unmap → 任务栏图标消失
+            win.hide()             # GTK 层隐藏，避免 GTK 认为还有可见窗口
+            self._set_render_priority(False)
+            # 后台继续跑要靠 hold()，do_activate 里已经 hold 过，这里不动
+            if getattr(self, "tray", None) is not None:
+                self.tray.set_visible(True)
+            print("[WRBG] 已退到系统托盘（点托盘图标恢复，阅读继续）", flush=True)
+        except Exception as e:
+            print("[WRBG] 退到托盘失败: %r" % (e,), flush=True)
+
+    def _on_tray_activate(self, icon):
+        """托盘单击：可见则隐藏，隐藏则恢复。"""
+        win = getattr(self, "win", None)
+        if win is not None and win.get_visible():
+            self._hide_to_tray()
+        else:
+            self._restore_window()
+
+    def _on_tray_menu(self, icon, button, time):
+        """托盘右键菜单：恢复 / 彻底退出。"""
+        menu = Gtk.Menu()
+        mi_show = Gtk.MenuItem(label="显示窗口")
+        mi_show.connect("activate", lambda *_: self._restore_window())
+        menu.append(mi_show)
+        mi_quit = Gtk.MenuItem(label="彻底退出")
+        mi_quit.connect("activate", lambda *_: self.quit_app())
+        menu.append(mi_quit)
+        menu.show_all()
+        menu.popup(None, None, None, None, button, time)
 
     def _set_render_priority(self, foreground):
         """窗口最小化/恢复时降低 WebKit 的后台开销。
@@ -1149,6 +1217,9 @@ class WereadApp(Gtk.Application):
         win = getattr(self, "win", None)
         if win is None:
             return
+        gw = win.get_window()
+        if gw is not None:
+            gw.show()        # 从 withdraw（unmap）状态拉回，否则 show_all 不够
         win.deiconify()      # 从任务栏最小化状态还原
         win.show_all()
         # 恢复可见：把渲染优先级调回前台，否则一直停留在后台低帧率，
