@@ -2,6 +2,33 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.4] - 2026-12-02
+
+修复：全屏状态进入后台计时后，恢复时不能回到全屏。
+
+### 问题
+
+F11 全屏的窗口进「后台计时」，退出后只变回一块大窗口，不是全屏。
+
+原因：保存状态时只记了 `max`（最大化），**没记全屏**。而全屏 ≠ 最大化——
+实测 `is_maximized()` 在全屏时返回 `False`，于是恢复时走了 `resize` 分支。
+
+```
+全屏后  full=1 max=0  is_maximized()=False
+```
+
+### 修复
+
+- 保存时增加 `full` 字段（`window_fullscreen()` 读 `_NET_WM_STATE_FULLSCREEN`）
+- 恢复优先级：**全屏 > 最大化 > 原尺寸+位置**
+  全屏必须最先判断，混在 maximize 里会退化成「一块大窗口」。
+
+### 顺带加固
+
+`max` 的判断也从 `win.is_maximized()` 换成 `window_maximized()`（读 WM 的
+`_NET_WM_STATE`）——和 `Gdk.Window.get_state()` 一样，GTK 的状态查询可能
+读到内部缓存。实测四个窗口（两个最大化、两个普通）全部判断正确。
+
 ## [1.3.3] - 2026-12-02
 
 换上设计好的应用图标。

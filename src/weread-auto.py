@@ -286,6 +286,94 @@ def app_icon_path():
     return None
 
 
+def window_maximized(win):
+    """判断窗口是否处于最大化（_NET_WM_STATE 同时含 VERT+HORZ）。
+
+    不用 Gtk.Window.is_maximized()：它和 Gdk.Window.get_state() 一样
+    读的是 GTK 内部缓存，窗口被 unmaximize() 之后仍可能返回旧值。
+    _NET_WM_STATE 由 WM 写，含 _NET_WM_STATE_MAXIMIZED_VERT 和
+    _NET_WM_STATE_MAXIMIZED_HORZ 两个才算真正最大化。
+    """
+    ctx = _x11()
+    if not ctx.get("ready"):
+        return False
+    try:
+        gw = win.get_window()
+        if gw is None:
+            return False
+        xid = gw.get_xid()
+        lib, dpy = ctx["lib"], ctx["dpy"]
+        c_ulong, c_int, c_void_p = ctx["c_ulong"], ctx["c_int"], ctx["c_void_p"]
+        POINTER, byref, ctypes = ctx["POINTER"], ctx["byref"], ctx["ctypes"]
+        a_prop = lib.XInternAtom(dpy, b"_NET_WM_STATE", 1)
+        a_vert = lib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_VERT", 1)
+        a_horz = lib.XInternAtom(dpy, b"_NET_WM_STATE_MAXIMIZED_HORZ", 1)
+        if not a_prop:
+            return False
+        t, f, n, b = c_ulong(), c_int(), c_ulong(), c_ulong()
+        prop = c_void_p()
+        r = lib.XGetWindowProperty(dpy, xid, a_prop, 0, 64, 0, 0,
+                                   byref(t), byref(f), byref(n), byref(b),
+                                   byref(prop))
+        if r != 0 or not prop or n.value == 0:
+            return False
+        arr = ctypes.cast(prop, POINTER(c_ulong))
+        found_v = found_h = False
+        for i in range(n.value):
+            a = arr[i]
+            if a == a_vert:
+                found_v = True
+            elif a == a_horz:
+                found_h = True
+        lib.XFree(prop)
+        return bool(found_v and found_h)
+    except Exception:
+        return False
+
+
+def window_fullscreen(win):
+    """判断窗口是否全屏（_NET_WM_STATE_FULLSCREEN）。
+
+    **全屏 ≠ 最大化**：
+      最大化 = 占满工作区（标题栏还在）
+      全屏   = F11 那种，无标题栏、占满整个屏幕
+    后台计时退出时必须区分这两者，否则全屏的窗口只会被 resize 成
+    「一块很大的普通窗口」，看着就像"没恢复全屏"。
+    """
+    ctx = _x11()
+    if not ctx.get("ready"):
+        return False
+    try:
+        gw = win.get_window()
+        if gw is None:
+            return False
+        xid = gw.get_xid()
+        lib, dpy = ctx["lib"], ctx["dpy"]
+        c_ulong, c_int, c_void_p = ctx["c_ulong"], ctx["c_int"], ctx["c_void_p"]
+        POINTER, byref, ctypes = ctx["POINTER"], ctx["byref"], ctx["ctypes"]
+        a_prop = lib.XInternAtom(dpy, b"_NET_WM_STATE", 1)
+        a_full = lib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 1)
+        if not a_prop or not a_full:
+            return False
+        t, f, n, b = c_ulong(), c_int(), c_ulong(), c_ulong()
+        prop = c_void_p()
+        r = lib.XGetWindowProperty(dpy, xid, a_prop, 0, 64, 0, 0,
+                                   byref(t), byref(f), byref(n), byref(b),
+                                   byref(prop))
+        if r != 0 or not prop or n.value == 0:
+            return False
+        arr = ctypes.cast(prop, POINTER(c_ulong))
+        hit = False
+        for i in range(n.value):
+            if arr[i] == a_full:
+                hit = True
+                break
+        lib.XFree(prop)
+        return hit
+    except Exception:
+        return False
+
+
 def window_iconified(win):
     """判断窗口是否被最小化（WM_STATE == Iconic）。
 
@@ -2056,11 +2144,18 @@ class WereadApp(Gtk.Application):
         if enable:
             # 记下原状态，退出时还原
             try:
+                # 用 WM 的 _NET_WM_STATE 判断（is_maximized() 读的是
+                # GTK 缓存，不可靠）。最大化状态不用存尺寸 —— 还原时
+                # 直接 maximize()，存的尺寸是工作区大小、没意义。
                 self._bg_saved = {
-                    "max": bool(win.is_maximized()),
+                    "full": window_fullscreen(win),   # F11 全屏（≠ 最大化）
+                    "max": window_maximized(win),
                     "size": tuple(win.get_size()),
                     "pos": tuple(win.get_position()),
                 }
+                print("[BG] 保存原状态: full=%s max=%s size=%s pos=%s" % (
+                    self._bg_saved["full"], self._bg_saved["max"],
+                    self._bg_saved["size"], self._bg_saved["pos"]), flush=True)
             except Exception:
                 self._bg_saved = {}
             self._bg_on = True
@@ -2158,7 +2253,13 @@ class WereadApp(Gtk.Application):
                 self.left_box.set_size_request(900, -1)
             saved = getattr(self, "_bg_saved", None) or {}
             try:
-                if saved.get("max"):
+                # 还原优先级：全屏 > 最大化 > 原尺寸+位置。
+                # 全屏必须最先判断 —— 全屏窗口的 is_maximized/尺寸都不可信，
+                # 混在 maximize 里会退化成「一块大窗口」而不是真全屏。
+                if saved.get("full"):
+                    win.fullscreen()
+                    self._is_fullscreen = True
+                elif saved.get("max"):
                     win.maximize()
                 elif saved.get("size"):
                     win.resize(saved["size"][0], saved["size"][1])
@@ -2166,6 +2267,8 @@ class WereadApp(Gtk.Application):
                         win.move(saved["pos"][0], saved["pos"][1])
             except Exception:
                 pass
+            print("[BG] 还原窗口: full=%s max=%s" % (
+                saved.get("full"), saved.get("max")), flush=True)
             win.present()
             self._apply_look()   # 侧栏要不要显示交回「纯阅读模式」决定
             self._set_status("● 已恢复界面")
