@@ -1231,14 +1231,20 @@ class WereadApp(Gtk.Application):
         return True   # 阻止 GTK 默认销毁（quit_app 负责收尾）
 
     def _on_bg_read_clicked(self, btn):
-        """「后台阅读」：窗口从任务栏消失，退到系统托盘，后台继续翻页。
+        """「后台阅读」：最小化窗口，后台继续自动翻页（不计时长）。
 
-        用 withdraw()（X 层 unmap）而不是 iconify()。UKUI 的任务栏插件
-        （libtaskbar.so）根本不读 _NET_WM_STATE_SKIP_TASKBAR，只认窗口的
-        map 状态 —— iconify 仍会在任务栏留图标，withdraw 才真正退出。
-        实测 xdotool windowunmap 后任务栏图标立刻消失。
+        走 iconify()，任务栏会留图标，点它就能回来。
+        （曾经改成 withdraw() 退到托盘、任务栏不留图标，后来撤回了——
+        用户要的是任务栏保留图标。托盘图标仍在，单击也能恢复。）
         """
-        self._hide_to_tray()
+        try:
+            if self.win is not None:
+                self.win.iconify()
+            self._set_render_priority(False)
+            print("[WRBG] 手动转入后台继续自动阅读（任务栏可恢复，回来按 Q 退出）",
+                  flush=True)
+        except Exception as e:
+            print("[WRBG] 后台阅读失败: %r" % (e,), flush=True)
 
     # ---- 系统托盘 ----
     def _init_tray(self):
@@ -1270,29 +1276,17 @@ class WereadApp(Gtk.Application):
         self.tray.connect("popup-menu", self._on_tray_menu)
         print("[WRBG] 托盘图标已就绪", flush=True)
 
-    def _hide_to_tray(self):
-        """窗口从任务栏消失，只剩托盘图标；阅读继续跑。"""
-        try:
-            win = getattr(self, "win", None)
-            if win is None:
-                return
-            gw = win.get_window()
-            if gw is not None:
-                gw.withdraw()      # X 层 unmap → 任务栏图标消失
-            win.hide()             # GTK 层隐藏，避免 GTK 认为还有可见窗口
-            self._set_render_priority(False)
-            # 后台继续跑要靠 hold()，do_activate 里已经 hold 过，这里不动
-            if getattr(self, "tray", None) is not None:
-                self.tray.set_visible(True)
-            print("[WRBG] 已退到系统托盘（点托盘图标恢复，阅读继续）", flush=True)
-        except Exception as e:
-            print("[WRBG] 退到托盘失败: %r" % (e,), flush=True)
-
     def _on_tray_activate(self, icon):
-        """托盘单击：可见则隐藏，隐藏则恢复。"""
+        """托盘单击：可见则最小化，已最小化则恢复。"""
         win = getattr(self, "win", None)
         if win is not None and win.get_visible():
-            self._hide_to_tray()
+            try:
+                win.iconify()
+                self._set_render_priority(False)
+                print("[WRBG] 托盘单击 → 最小化（任务栏留图标，微信继续翻页）",
+                      flush=True)
+            except Exception as e:
+                print("[WRBG] 最小化失败: %r" % (e,), flush=True)
         else:
             self._restore_window()
 
@@ -1339,9 +1333,6 @@ class WereadApp(Gtk.Application):
         win = getattr(self, "win", None)
         if win is None:
             return
-        gw = win.get_window()
-        if gw is not None:
-            gw.show()        # 从 withdraw（unmap）状态拉回，否则 show_all 不够
         win.deiconify()      # 从任务栏最小化状态还原
         win.show_all()
         # 恢复可见：把渲染优先级调回前台，否则一直停留在后台低帧率，
