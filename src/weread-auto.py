@@ -261,6 +261,31 @@ def showing_desktop():
         return None
 
 
+def app_icon_path():
+    """返回应用图标的文件路径，找不到返回 None。
+
+    用**设计好的图标**（橙色书本 + 右上角闹钟，寓意"自动阅读"），
+    不是主题里的通用 accessories-text-editor —— 那个是文本编辑器，
+    跟微信读书毫无关系。
+
+    查找顺序：
+      1. flatpak 内：icons 装在 ../share/icons/hicolor/256x256/apps/
+         （相对本脚本 files/bin/ 的上级）
+      2. 仓库里：src/icons/weread.png
+      3. 找不到返回 None，调用方回退到 set_icon_name("com.user.wereadautoread")
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in (
+        "../share/icons/hicolor/256x256/apps/com.user.wereadautoread.png",
+        "icons/weread.png",
+        "../icons/weread.png",
+    ):
+        p = os.path.normpath(os.path.join(here, rel))
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def window_iconified(win):
     """判断窗口是否被最小化（WM_STATE == Iconic）。
 
@@ -479,7 +504,11 @@ class WereadApp(Gtk.Application):
         win.set_position(Gtk.WindowPosition.CENTER)
         win.set_resizable(True)
         try:
-            win.set_icon_name("accessories-text-editor")
+            _icon = app_icon_path()
+            if _icon:
+                win.set_icon_from_file(_icon)     # 设计图标（书 + 闹钟）
+            else:
+                win.set_icon_name("com.user.wereadautoread")
         except Exception:
             pass
         self._init_tray()
@@ -1306,9 +1335,13 @@ class WereadApp(Gtk.Application):
             print("[WRBG] 托盘创建失败: %r（不影响主功能）" % (e,), flush=True)
             self.tray = None
             return
-        # 图标沿用窗口图标，保持视觉一致
+        # 用设计好的图标（书 + 闹钟），和窗口、启动器保持一致
         try:
-            self.tray.set_from_icon_name("accessories-text-editor")
+            _icon = app_icon_path()
+            if _icon:
+                self.tray.set_from_file(_icon)
+            else:
+                self.tray.set_from_icon_name("com.user.wereadautoread")
         except Exception:
             try:
                 self.tray.set_from_stock(Gtk.STOCK_INFO)

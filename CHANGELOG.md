@@ -2,6 +2,28 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.3] - 2026-12-02
+
+换上设计好的应用图标。
+
+### 变更
+
+- **窗口图标和托盘图标**从主题里的 `accessories-text-editor`（通用文本编辑器，
+  和微信读书毫无关系）换成**设计好的图标**：橙色圆角背景 + 打开的书 +
+  右上角闹钟，寓意"到点自动阅读"。
+
+### 新增
+
+- `app_icon_path()`：按固定顺序找图标文件
+  1. flatpak 内 `../share/icons/hicolor/256x256/apps/com.user.wereadautoread.png`
+  2. 仓库 `src/icons/weread.png`
+  3. 都找不到回退 `set_icon_name("com.user.wereadautoread")`
+
+  用 `set_icon_from_file()` 而不是 `set_icon_name()`，因为图标不在系统主题里，
+  按名字找不到。
+- `src/icons/weread.png` —— 图标本体（256×256）
+- `src/icons/preview-effect.png` —— 设计稿效果图（600×690）
+
 ## [1.3.2] - 2026-12-02
 
 后台计时窗口改为「防最小化，不置顶」—— 可被其他窗口覆盖，但绝不缩到任务栏。
