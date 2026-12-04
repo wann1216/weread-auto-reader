@@ -11,7 +11,7 @@ import os, sys, json
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import Gtk, WebKit2, GLib, Gdk, Gio, GObject
+from gi.repository import Gtk, WebKit2, GLib, Gdk, Gio, GObject, Pango, PangoCairo
 
 APP_ID = "com.user.wereadautoread"
 DATA_DIR = os.path.join(GLib.get_user_data_dir(), "weread-auto")
@@ -501,6 +501,22 @@ spin { font-size: 16px; font-weight: bold; }
 """.encode("utf-8")
 
 # ---------- 注入用 JS ----------
+def _pump_events(max_n=200):
+    """把 GTK 事件队列里已排队的事件跑完，最多跑 max_n 轮。
+
+    用途：hide() 之后立刻把这一帧画出来。平时主循环会自己转，
+    但退出路径上我们没时间等下一轮 —— 不等，窗口就"按了关闭还在"。
+    加上限是防止某些控件持续产生事件（动画/flash）把这里变成死循环。
+    """
+    try:
+        n = 0
+        while Gtk.events_pending() and n < max_n:
+            Gtk.main_iteration_do(False)
+            n += 1
+    except Exception:
+        pass
+
+
 def js_inject_auto_reader():
     # 把 auto_reader.js 内容读进来注入
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_reader.js")
@@ -599,7 +615,9 @@ class WereadApp(Gtk.Application):
                 win.set_icon_name("com.user.wereadautoread")
         except Exception:
             pass
-        self._init_tray()
+        # 托盘图标不在这里建：Gtk.StatusIcon 要跟面板做一轮 XEmbed 协商，
+        # 在 flatpak + UKUI 下可能卡住几十上百毫秒。它跟首屏无关，
+        # 挪到窗口显示之后再建，别挡首帧。见 _init_tray_soon()。
 
         # 加载 CSS
         css_provider = Gtk.CssProvider()
@@ -978,11 +996,17 @@ class WereadApp(Gtk.Application):
         scard.pack_start(self.page_label, False, False, 0)
         side.pack_start(scard, False, False, 0)
 
+        # 本周阅读时长分布（扁长柱状图，柱顶标时长）
+        side.pack_start(self._build_week_chart(), False, False, 0)
+        self._update_week_chart(force=True)
+
         win.show_all()
         # 初始化外观：默认纯阅读模式下要把控制台收起来、按钮文字同步。
         # 必须在 show_all() 之后，否则 hide() 会被随后的 show_all() 覆盖。
         self._apply_look()
         self._sync_back_btn()
+        # 托盘放到首帧之后建，避免它的 XEmbed 握手拖慢窗口出现
+        GLib.idle_add(self._init_tray_soon)
 
         # 键盘左右键手动翻页：方向键在 WebView 内也能用，
         # 但有些情况下焦点在侧栏控件上会被吞掉，所以在窗口级兜一层。
@@ -1408,6 +1432,14 @@ class WereadApp(Gtk.Application):
             print("[WRBG] 后台阅读失败: %r" % (e,), flush=True)
 
     # ---- 系统托盘 ----
+    def _init_tray_soon(self):
+        """首帧画完后再建托盘图标（idle 回调，只跑一次）。"""
+        try:
+            self._init_tray()
+        except Exception as e:
+            print("[WRBG] 托盘延后初始化失败: %r" % (e,), flush=True)
+        return False
+
     def _init_tray(self):
         """建系统托盘图标。单击=恢复/隐藏切换，右键=菜单（退出）。
 
@@ -1526,6 +1558,9 @@ class WereadApp(Gtk.Application):
         try:
             if self.win is not None:
                 self.win.hide()
+            # 光 hide() 只是把请求排进队列，主循环忙着的时候这一帧不会立刻画出来，
+            # 用户看到的就是"点了关闭窗口还在"。这里强制把队列里的事件跑完。
+            _pump_events()
         except Exception:
             pass
         # ② 通知网页停止（不等待回调，发出去就行）
@@ -1540,8 +1575,25 @@ class WereadApp(Gtk.Application):
         # ③ 给 GTK 一轮机会先把窗口销毁画出来，再退出主循环。
         #    直接 self.quit() 会让销毁和退出挤在同一帧，反而更卡。
         def _bye():
-            self.quit()
-            return False
+            try:
+                self.quit()
+            except Exception:
+                pass
+            # quit() 只是让主循环退出；之后 Python 还要跑 WebKit/GTK 的
+            # 析构（Web/Network/GPU 三个子进程逐个回收），软件渲染下能拖好几秒，
+            # 这期间任务栏图标和进程都还挂着。
+            # 设置和统计在 ② 已经落过盘，这里直接硬退出，不做任何清理。
+            try:
+                _pump_events()
+            except Exception:
+                pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
+
         GLib.timeout_add(80, _bye)
 
     def _web_input_focused(self):
@@ -1618,9 +1670,168 @@ class WereadApp(Gtk.Application):
         self.toggle_pure()
 
     # ---- 阅读统计 ----
+    # ---------- 本周阅读时长柱状图 ----------
+    # 侧栏只有 ~200px 宽，所以做成「扁长」：矮一点、七根柱子并排，
+    # 柱顶直接标时长，下面一行周一~周日。不画 Y 轴刻度（宽度不够，
+    # 而且柱顶数字已经比刻度更直接）。
+    WEEK_CN = ("一", "二", "三", "四", "五", "六", "日")
+
+    @staticmethod
+    def _fmt_short(sec):
+        """柱顶的紧凑时长：45m / 8.7h。0 或不足 1 分钟返回空串。"""
+        try:
+            sec = int(sec or 0)
+        except (TypeError, ValueError):
+            return ""
+        if sec < 60:
+            return ""
+        minutes = sec // 60
+        if minutes < 60:
+            return "%dm" % minutes
+        return "%.1fh" % (minutes / 60.0)
+
+    def _build_week_chart(self):
+        """建「本周阅读时长」卡片（放进侧栏滚动区）。"""
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.get_style_context().add_class("card")
+        # 比别的卡片少留一点左右边距：柱子要 7 根，横向空间越多越好
+        card.set_margin_left(8); card.set_margin_right(8)
+        card.set_margin_top(4); card.set_margin_bottom(6)
+
+        self.week_area = Gtk.DrawingArea()
+        # 扁：84px 高，其中上下各留 13px 给数字和周几
+        self.week_area.set_size_request(-1, 84)
+        self.week_area.connect("draw", self._draw_week_chart)
+        card.pack_start(self.week_area, False, False, 0)
+
+        self._week_data = [0] * 7
+        self._week_today = 0
+        return card
+
+    def _update_week_chart(self, force=False):
+        """重算本周数据，有变化才重绘（避免每次轮询都刷一遍）。"""
+        area = getattr(self, "week_area", None)
+        if area is None:
+            return
+        if self.stats is None:
+            data, today = [0] * 7, -1
+        else:
+            try:
+                data, today = self.stats.week_seconds()
+            except Exception:
+                data, today = [0] * 7, -1
+        if not force and data == getattr(self, "_week_data", None) \
+                and today == getattr(self, "_week_today", None):
+            return
+        self._week_data = data
+        self._week_today = today
+        # 悬停看完整说法，柱顶只放得下紧凑写法
+        try:
+            total = sum(data)
+            peak = max(data) if data else 0
+            if peak > 0:
+                who = self.WEEK_CN[data.index(peak)]
+                area.set_tooltip_text("本周共 %s · 周%s最多 %s"
+                                      % (fmt_duration(total), who, fmt_duration(peak)))
+            else:
+                area.set_tooltip_text("本周还没有阅读记录")
+        except Exception:
+            pass
+        area.queue_draw()
+
+    def _draw_week_chart(self, area, cr):
+        """DrawingArea 的 draw 回调：拿到分配尺寸，交给纯绘图函数。"""
+        self._paint_week(cr, area.get_allocated_width(), area.get_allocated_height())
+        return False
+
+    def _paint_week(self, cr, W, H):
+        """把七根柱子画到任意 cairo 上下文上。
+
+        单独拆出来是为了能离屏渲染成 PNG 做验证 —— 不用真开窗口。
+        坐标全部按传入的 W/H 算，缩放窗口不会错位。
+        """
+        data = getattr(self, "_week_data", [0] * 7) or [0] * 7
+        today = getattr(self, "_week_today", -1)
+
+        pad_top = 13.0      # 柱顶数字
+        pad_bot = 16.0      # 底部周几（留够，否则汉字下缘会被裁掉）
+        base_y = H - pad_bot
+        max_h = max(1.0, base_y - pad_top)
+
+        slot = W / 7.0
+        bw = max(6.0, min(18.0, slot * 0.56))
+        vmax = max(data) if data else 0
+
+        def set_color(r, g, b, a=1.0):
+            cr.set_source_rgba(r / 255.0, g / 255.0, b / 255.0, a)
+
+        # 基线
+        set_color(0xEA, 0xEC, 0xEF)
+        cr.set_line_width(1)
+        cr.move_to(0, base_y + 0.5)
+        cr.line_to(W, base_y + 0.5)
+        cr.stroke()
+
+        desc_val = Pango.FontDescription("Sans 7")
+        desc_day = Pango.FontDescription("Sans 8")
+
+        def draw_text(text, cx, y, desc, rgb):
+            if not text:
+                return
+            try:
+                lay = PangoCairo.create_layout(cr)
+                lay.set_font_description(desc)
+                lay.set_text(text, -1)
+                tw, _th = lay.get_pixel_size()
+                cr.move_to(cx - tw / 2.0, y)
+                set_color(*rgb)
+                PangoCairo.show_layout(cr, lay)
+            except Exception:
+                pass
+
+        if vmax <= 0:
+            # 空状态：别画一排 0 高的柱子，看着像坏了
+            draw_text("本周还没有阅读记录", W / 2.0, base_y - 24,
+                      Pango.FontDescription("Sans 8"), (0x9A, 0xA0, 0xA6))
+            for i in range(7):
+                draw_text(self.WEEK_CN[i], (i + 0.5) * slot, base_y + 2, desc_day,
+                          (0x1E, 0x7B, 0xE8) if i == today else (0xA8, 0xAE, 0xB6))
+            return
+
+        for i, v in enumerate(data):
+            cx = (i + 0.5) * slot
+            is_today = (i == today)
+            h = 0.0 if v <= 0 else max(3.0, max_h * (v / float(vmax)))
+
+            if h > 0:
+                # 柱子颜色：最高的一根深蓝，其余浅蓝
+                if v == vmax:
+                    set_color(0x1E, 0x7B, 0xE8)
+                else:
+                    set_color(0x6F, 0xB3, 0xF7)
+                x = cx - bw / 2.0
+                y = base_y - h
+                r = min(3.0, h / 2.0, bw / 2.0)
+                # 圆顶矩形：下面直角、上面圆角
+                cr.move_to(x, base_y)
+                cr.line_to(x, y + r)
+                cr.arc(x + r, y + r, r, 3.14159, 4.71239)       # 左上角
+                cr.line_to(x + bw - r, y)
+                cr.arc(x + bw - r, y + r, r, 4.71239, 6.28319)  # 右上角
+                cr.line_to(x + bw, base_y)
+                cr.close_path()
+                cr.fill()
+
+            # 柱顶时长：柱子上方 2px
+            label = self._fmt_short(v)
+            if label:
+                ly = (base_y - h) - 11.0 if h > 0 else (base_y - 11.0)
+                draw_text(label, cx, max(0.0, ly), desc_val, (0x6B, 0x72, 0x80))
+
+            draw_text(self.WEEK_CN[i], cx, base_y + 2, desc_day,
+                      (0x1E, 0x7B, 0xE8) if is_today else (0xA8, 0xAE, 0xB6))
+
     def _flush_stats(self):
-        """把未落盘的统计数据写进文件。退出、关窗时都要调一次，
-        否则最后不到 1 分钟的阅读记录会丢。"""
         if self.stats is None:
             return
         try:
@@ -2559,6 +2770,8 @@ class WereadApp(Gtk.Application):
                         if getattr(self, "_last_stats_text", None) != t:
                             self._last_stats_text = t
                             self.stats_label.set_label(t)
+                            # 今日数字变了，本周柱状图大概率也变了
+                            self._update_week_chart()
 
                 # ---- 后台失焦兜底驱动 ----
                 # WebKit 在窗口失焦/后台时会节流 WebView 里的 setTimeout，

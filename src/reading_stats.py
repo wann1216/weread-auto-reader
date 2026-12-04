@@ -139,6 +139,30 @@ class ReadingStats:
     def today_text(self):
         return fmt_duration(self.day_seconds())
 
+    def week_seconds(self, now=None):
+        """返回 (本周每天秒数[7], 今天是本周第几天 0=周一)。
+
+        以周一为一周起点（与微信读书的「本周」一致）。
+        未来几天返回 0，调用方自己决定要不要画。
+        """
+        try:
+            import datetime
+            t = time.localtime(now if now is not None else time.time())
+            d = datetime.date(t.tm_year, t.tm_mon, t.tm_mday)
+            monday = d - datetime.timedelta(days=d.weekday())
+            days = self.data.get("days", {})
+            out = []
+            for i in range(7):
+                key = (monday + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+                rec = days.get(key) or {}
+                try:
+                    out.append(max(0, int(rec.get("sec", 0))))
+                except (TypeError, ValueError):
+                    out.append(0)
+            return out, d.weekday()
+        except Exception:
+            return [0] * 7, 0
+
     def reset(self):
         self.data = {"version": VERSION, "days": {}}
         self._dirty = True

@@ -90,7 +90,7 @@
   var _bodyCache = { at: 0, txt: '' };
   function bodyText() {
     var now = Date.now();
-    if (_bodyCache.txt && now - _bodyCache.at < 500) return _bodyCache.txt;
+    if (_bodyCache.txt && now - _bodyCache.at < 5000) return _bodyCache.txt;
     var t = (document.body && document.body.innerText) || '';
     _bodyCache.at = now; _bodyCache.txt = t;
     return t;
@@ -178,20 +178,20 @@
   var _cvCache = { at: 0, fp: '' };
   function canvasFingerprint() {
     var now = Date.now();
-    if (_cvCache.fp && now - _cvCache.at < 1500) return _cvCache.fp;
+    if (_cvCache.fp && now - _cvCache.at < 6000) return _cvCache.fp;
     var cs = document.querySelectorAll('canvas');
     if (!cs.length) { _cvCache.at = now; _cvCache.fp = ''; return ''; }
     var sig = '', used = 0;
     try {
       var tmp = document.createElement('canvas');
-      tmp.width = 12; tmp.height = 12;
+      tmp.width = 6; tmp.height = 6;
       var ctx = tmp.getContext('2d');
       for (var i = 0; i < cs.length && i < 4; i++) {
         var r = cs[i].getBoundingClientRect ? cs[i].getBoundingClientRect() : null;
         if (!r || r.width < 100 || r.height < 100) continue;
-        ctx.clearRect(0, 0, 12, 12);
-        ctx.drawImage(cs[i], 0, 0, 12, 12);
-        var d = ctx.getImageData(0, 0, 12, 12).data;
+        ctx.clearRect(0, 0, 6, 6);
+        ctx.drawImage(cs[i], 0, 0, 6, 6);
+        var d = ctx.getImageData(0, 0, 6, 6).data;
         for (var j = 0; j < d.length; j += 8) {
           sig += String.fromCharCode(48 + (d[j] >> 4));
         }
@@ -1165,10 +1165,13 @@
     schedule();  // 每次翻页后重新调度，间隔有变化
   }
 
-  // 每秒巡检时间段（放在函数定义之后启动，依赖后面的 watchdog 定义）
+  // 巡检定时器。翻页本身由 tick 自己的 setTimeout 驱动，watchdog 只是
+  // 「时段切换 / 登录态 / 样式被站点重写」的兜底，1.5 秒足够。
+  // 软件渲染下这一轮开销不便宜：innerText 取全文会强制一次布局，
+  // canvas 取样更是 GPU 回读，所以能省就省。
   function startWatchdog() {
     if (S.watchdog) clearInterval(S.watchdog);
-    S.watchdog = setInterval(watchdog, 1000);
+    S.watchdog = setInterval(watchdog, 1500);
   }
 
   // ===== 阅读时间段 =====
@@ -1380,13 +1383,19 @@
         'color:#000000 !important;' +
         '}';
     }
-    // 内联样式优先级高于样式表，必须直接改元素
+    // 内联样式优先级高于样式表，必须直接改元素。
+    // 只在值确实不同时才写：重复 setProperty 同一个值仍会让内联样式标脏，
+    // 触发一轮样式重算 + 重绘，软件渲染下就是一次看得见的顿。
+    // 用「读当前内联值再比较」而不是打标记 —— 站点若中途重置颜色，还能补回去。
     var inline = ['.readerChapterContent_container', '.readerChapterContent',
                   '.wr_various_font_provider_wrapper', '.reader_flyleaf_container'];
     for (var k = 0; k < inline.length; k++) {
       var nodes = document.querySelectorAll(inline[k]);
       for (var m = 0; m < nodes.length; m++) {
-        nodes[m].style.setProperty('color', '#000000', 'important');
+        var el = nodes[m];
+        var cur = el.style.getPropertyValue('color');
+        if (cur === 'rgb(0, 0, 0)' || cur === '#000000' || cur === 'black') continue;
+        el.style.setProperty('color', '#000000', 'important');
       }
     }
   }
@@ -1473,7 +1482,13 @@
       } catch (e) {}
       return;
     }
-    refreshLook();
+    // 分频：样式补丁和登录判定都是重活（querySelectorAll / innerText / canvas 回读），
+    // 没必要每次都做。站点只在翻章时重写 body class，而翻章间隔 20 秒起，
+    // 所以 3 秒兜一次绰绰有余。
+    S.tick = (S.tick || 0) + 1;
+    var heavy = (S.tick % 2 === 1);
+
+    if (heavy) refreshLook();
     var active = inTimeWindow();
     if (active !== S.winActive) {
       S.winActive = active;
@@ -1493,7 +1508,7 @@
     // 页面加载中（翻页/导航的 DOM 半成品阶段）不做登录判定——
     // 此时弹层/文案结构不完整，误判会触发"已自动暂停"，加载完又自动恢复，
     // 表现为"动不动已暂停、一会儿又自己读了、恢复时卡一下"。
-    if (document.readyState === 'complete' && isLoginPage()) {
+    if (heavy && document.readyState === 'complete' && isLoginPage()) {
       if (S.running) {
         pause(true);
         log('检测到扫码登录框，已自动暂停（登录后会自动继续）');

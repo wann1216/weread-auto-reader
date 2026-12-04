@@ -121,6 +121,22 @@ packaging/
 python3 src/weread-auto.py
 ```
 
+**改完代码怎么马上验证**：已安装的 flatpak 是只读的（不可变部署），
+不能直接覆盖文件，重新打包又要几分钟。用这个脚本借运行时跑当前源码：
+
+```bash
+cd src && ./run-dev.sh
+```
+
+想试硬件加速（默认被 metadata 强制关掉了），换这个：
+
+```bash
+cd src && ./run-gpu.sh    # 去掉 LIBGL_ALWAYS_SOFTWARE 等三个变量
+```
+
+> 注意：应用是单实例的（GApplication）。旧实例还在跑时，新启动的进程
+> 只会把窗口叫出来然后退出 —— 测新代码前要先真正退出旧实例（按 Q 或托盘菜单退出）。
+
 ```bash
 # Flatpak 构建
 flatpak-builder --user --install build-dir packaging/flatpak-metadata
