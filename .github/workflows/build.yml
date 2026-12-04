@@ -1,0 +1,193 @@
+name: build-release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 1.2.0，不带 v）'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # GTK3 + WebKit2 的 gir 包按架构分发，必须用 aarch64 runner（public 仓库免费）
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
+            libgtk-3-0 libwebkit2gtk-4.1-0 \
+            python3-pypdf \
+            squashfs-tools zstd file binutils
+
+      - name: 计算版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本: $V"
+
+      # ── AppImage ────────────────────────────────────────────────
+      - name: 打 AppImage
+        run: |
+          set -e
+          V="${{ steps.ver.outputs.version }}"
+          APP="weread.AppDir"
+          rm -rf "$APP"
+          mkdir -p "$APP/usr/bin" "$APP/usr/share/applications" \
+                   "$APP/usr/share/icons/hicolor/256x256/apps" \
+                   "$APP/opt/weread-auto"
+
+          # 程序本体
+          cp -a src/. "$APP/opt/weread-auto/"
+          chmod +x "$APP/opt/weread-auto/weread-auto.py"
+
+          # 图标：src/icons 里第一个 png 就用它
+          ICON="$(find src/icons -name '*.png' -o -name '*.svg' 2>/dev/null | head -1)"
+          if [ -n "$ICON" ]; then
+            cp "$ICON" "$APP/usr/share/icons/hicolor/256x256/apps/weread-auto.png"
+            cp "$ICON" "$APP/weread-auto.png"
+          else
+            # 没有图标就生成一个纯色占位，避免 desktop 指向空
+            printf 'P6\n1 1\n255\n\xf5\xb3\x01' > "$APP/weread-auto.ppm"
+          fi
+
+          cat > "$APP/usr/bin/weread-auto" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          APP="$(cd "$HERE/../.." && pwd)"
+          export PATH=/usr/local/bin:/usr/bin:/bin
+          exec python3 "$APP/opt/weread-auto/weread-auto.py" "$@"
+          EOF
+          chmod +x "$APP/usr/bin/weread-auto"
+
+          if [ -f packaging/weread-auto.desktop ]; then
+            sed 's|^Exec=.*|Exec=weread-auto %U|; s|^Icon=.*|Icon=weread-auto|' \
+              packaging/weread-auto.desktop > "$APP/usr/share/applications/weread-auto.desktop"
+          else
+            cat > "$APP/usr/share/applications/weread-auto.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=微信读书 自动阅读
+          Comment=微信读书桌面端自动翻页
+          Exec=weread-auto %U
+          Icon=weread-auto
+          Categories=Office;Viewer;
+          Terminal=false
+          EOF
+          fi
+          cp "$APP/usr/share/applications/weread-auto.desktop" "$APP/weread-auto.desktop"
+
+          cat > "$APP/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="$HERE/usr/bin:$PATH"
+          exec "$HERE/usr/bin/weread-auto" "$@"
+          EOF
+          chmod +x "$APP/AppRun"
+
+          if command -v appimagetool >/dev/null 2>&1; then
+            ARCH=aarch64 appimagetool "$APP" "weread-auto-${V}-aarch64.AppImage"
+          else
+            curl -fsSL -o runtime \
+              https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+            chmod +x runtime
+            rm -f app.sqfs
+            mksquashfs "$APP" app.sqfs -comp zstd -root-owned -noappend -no-progress >/dev/null
+            cat runtime app.sqfs > "weread-auto-${V}-aarch64.AppImage"
+          fi
+          chmod +x "weread-auto-${V}-aarch64.AppImage"
+          ls -lh *.AppImage
+
+      # ── deb ─────────────────────────────────────────────────────
+      - name: 打 deb
+        run: |
+          set -e
+          V="${{ steps.ver.outputs.version }}"
+          P="pkgroot"
+          rm -rf "$P"
+          mkdir -p "$P/DEBIAN" "$P/opt/weread-auto" "$P/usr/bin" \
+                   "$P/usr/share/applications" "$P/usr/share/icons/hicolor/256x256/apps"
+
+          cp -a src/. "$P/opt/weread-auto/"
+          chmod +x "$P/opt/weread-auto/weread-auto.py"
+
+          ICON="$(find src/icons -name '*.png' -o -name '*.svg' 2>/dev/null | head -1)"
+          [ -n "$ICON" ] && cp "$ICON" "$P/usr/share/icons/hicolor/256x256/apps/weread-auto.png"
+
+          cat > "$P/usr/bin/weread-auto" <<'EOF'
+          #!/bin/sh
+          export PATH=/usr/local/bin:/usr/bin:/bin
+          exec python3 /opt/weread-auto/weread-auto.py "$@"
+          EOF
+          chmod +x "$P/usr/bin/weread-auto"
+
+          if [ -f packaging/weread-auto.desktop ]; then
+            sed 's|^Exec=.*|Exec=weread-auto %U|; s|^Icon=.*|Icon=weread-auto|' \
+              packaging/weread-auto.desktop > "$P/usr/share/applications/weread-auto.desktop"
+          else
+            cat > "$P/usr/share/applications/weread-auto.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=微信读书 自动阅读
+          Comment=微信读书桌面端自动翻页
+          Exec=weread-auto %U
+          Icon=weread-auto
+          Categories=Office;Viewer;
+          Terminal=false
+          EOF
+          fi
+
+          cat > "$P/DEBIAN/control" <<EOF
+          Package: weread-auto
+          Version: ${V}
+          Section: utils
+          Priority: optional
+          Architecture: arm64
+          Maintainer: wann1216 <wann1216@users.noreply.github.com>
+          Depends: python3, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1
+          Recommends: python3-pypdf
+          Description: 微信读书桌面端自动阅读
+           自动翻页、无人值守、读完自动换书（GTK3 + WebKit2）。
+          EOF
+
+          dpkg-deb --build --root-owner-group "$P" "weread-auto_${V}_arm64.deb"
+          ls -lh *.deb
+
+      - name: 校验
+        run: |
+          sha256sum weread-auto-*.AppImage weread-auto_*.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            weread-auto-*.AppImage
+            weread-auto_*.deb
+            SHA256SUMS.txt
+          body: |
+            ## 微信读书 自动阅读 v${{ steps.ver.outputs.version }}
+
+            | 文件 | 用途 |
+            |---|---|
+            | `weread-auto-*-aarch64.AppImage` | 免安装，`chmod +x` 后双击 |
+            | `weread-auto_*_arm64.deb` | Debian/Ubuntu 系安装 |
+
+            **依赖**：GTK3、WebKit2GTK 4.1、python3-gi（deb 会自己装）。
