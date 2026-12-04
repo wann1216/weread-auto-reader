@@ -6,7 +6,7 @@
 - 设定翻页间隔（默认 20 秒）
 - 读完自动跳推荐第一本，间隔不变
 """
-import os, sys, json
+import os, sys, json, threading, urllib.request, urllib.error
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -997,7 +997,13 @@ class WereadApp(Gtk.Application):
         side.pack_start(scard, False, False, 0)
 
         # 本周阅读时长分布（扁长柱状图，柱顶标时长）
+        # 先放 Key 卡片：填了就走官方统计，柱状图显示的是微信 server 记的数
+        self._official_week = None
+        self._official_total = 0
+        self._fetching = False
+        # 图在上、Key 输入在下（侧栏越往下越次要，输入是一次性的事）
         side.pack_start(self._build_week_chart(), False, False, 0)
+        side.pack_start(self._build_official_card(), False, False, 0)
         self._update_week_chart(force=True)
 
         win.show_all()
@@ -1007,6 +1013,10 @@ class WereadApp(Gtk.Application):
         self._sync_back_btn()
         # 托盘放到首帧之后建，避免它的 XEmbed 握手拖慢窗口出现
         GLib.idle_add(self._init_tray_soon)
+        # 有 Key 就先拉一次官方统计，之后每 10 分钟刷新一次
+        if (self.cfg.get("weread_api_key") or "").strip():
+            GLib.timeout_add(1500, self._official_first)
+            GLib.timeout_add_seconds(600, self._official_periodic)
 
         # 键盘左右键手动翻页：方向键在 WebView 内也能用，
         # 但有些情况下焦点在侧栏控件上会被吞掉，所以在窗口级兜一层。
@@ -1670,6 +1680,145 @@ class WereadApp(Gtk.Application):
         self.toggle_pure()
 
     # ---- 阅读统计 ----
+    # ---------- 微信读书官方阅读统计 ----------
+    # 官方 Skills API：POST i.weread.qq.com/api/agent/gateway
+    #   api_name=/readdata/detail, mode=weekly, baseTime=0（当前周）
+    # 返回里 readTimes 是「按天分桶的秒数」字典（key=当天时间戳），
+    # totalReadTime 是本周期总和（秒）。
+    # Key 从 https://weread.qq.com/r/weread-skills 取，形如 wrk-xxxx。
+    WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway"
+
+    def _build_official_card(self):
+        """侧栏里填官方 API Key 的小卡片（放在柱状图上方）。"""
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.get_style_context().add_class("card")
+        card.set_margin_left(8); card.set_margin_right(8)
+        card.set_margin_top(4); card.set_margin_bottom(2)
+
+        head = Gtk.Label(label="官方阅读时长")
+        head.set_xalign(0)
+        head.get_style_context().add_class("lbl-inline")
+        card.pack_start(head, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.wr_key_entry = Gtk.Entry()
+        self.wr_key_entry.set_placeholder_text("wrk-...")
+        self.wr_key_entry.set_text((self.cfg.get("weread_api_key") or ""))
+        self.wr_key_entry.set_hexpand(True)
+        self.wr_key_entry.set_width_chars(10)
+        self.wr_key_entry.set_tooltip_text(
+            "微信读书官方统计的 API Key，在 weread.qq.com/r/weread-skills 获取。\n"
+            "填了之后柱状图显示官方数据，不填则用本机估算。")
+        self.wr_key_entry.connect("activate", self.on_save_wr_key)
+        row.pack_start(self.wr_key_entry, True, True, 0)
+
+        btn = Gtk.Button(label="⟳")
+        btn.set_tooltip_text("保存并拉取官方数据")
+        btn.get_style_context().add_class("btn-header")
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.connect("clicked", self.on_save_wr_key)
+        row.pack_start(btn, False, False, 0)
+        card.pack_start(row, False, False, 0)
+        return card
+
+    def on_save_wr_key(self, _w=None):
+        key = (self.wr_key_entry.get_text() or "").strip()
+        self.cfg["weread_api_key"] = key
+        save_config(self.cfg)
+        if not key:
+            self._official_week = None
+            self._update_week_chart(force=True)
+            self._set_status("● 已清除 API Key，柱状图改回本机估算")
+            return
+        if not key.startswith("wrk-"):
+            self._set_status("● Key 格式不对，应以 wrk- 开头")
+            return
+        self._set_status("● 正在拉取官方阅读统计…")
+        self._fetch_official_week(force=True)
+
+    def _fetch_official_week(self, force=False):
+        """后台线程拉本周官方数据，避免卡住界面（网络慢时尤其明显）。"""
+        key = (self.cfg.get("weread_api_key") or "").strip()
+        if not key:
+            return
+        if getattr(self, "_fetching", False) and not force:
+            return
+        self._fetching = True
+
+        def work():
+            payload = json.dumps({
+                "api_name": "/readdata/detail",
+                "mode": "weekly",
+                "baseTime": 0,          # 0 = 当前周期，服务端会归一到本周一
+                "skill_version": "1.0.3",
+            }).encode()
+            req = urllib.request.Request(
+                self.WEREAD_GATEWAY, data=payload, method="POST",
+                headers={
+                    "Authorization": "Bearer " + key,
+                    "Content-Type": "application/json",
+                    "User-Agent": "weread-auto/1.3.7",
+                })
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    body = resp.read().decode("utf-8", "ignore")
+                data = json.loads(body)
+                GLib.idle_add(self._apply_official_week, data)
+            except urllib.error.HTTPError as e:
+                tip = "Key 无效或已过期" if e.code in (401, 403) else f"HTTP {e.code}"
+                GLib.idle_add(self._official_failed, tip)
+            except Exception as e:
+                GLib.idle_add(self._official_failed, str(e)[:60])
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _official_failed(self, why):
+        self._fetching = False
+        print("[WRS] 官方统计拉取失败:", why, flush=True)
+        self._set_status("● 官方统计拉取失败：%s" % why)
+        return False
+
+    def _apply_official_week(self, data):
+        """把 /readdata/detail 的回包折算成「本周七天秒数」。"""
+        self._fetching = False
+        try:
+            import datetime
+            # 网关有时候 HTTP 200 但 errcode 非 0，这种要当失败处理
+            errcode = data.get("errcode")
+            if errcode not in (0, None) or (data.get("errmsg") and not data.get("readTimes")):
+                self._official_failed(str(data.get("errmsg") or ("errcode %s" % errcode)))
+                return False
+            rt = data.get("readTimes") or {}
+            base = int(data.get("baseTime") or 0)
+            if base > 0:
+                monday = datetime.date.fromtimestamp(base)   # 服务端已归一化到本周一
+            else:
+                today = datetime.date.today()
+                monday = today - datetime.timedelta(days=today.weekday())
+
+            week = [0] * 7
+            for k, v in rt.items():
+                try:
+                    d = datetime.date.fromtimestamp(int(k))
+                    sec = int(v)
+                except (TypeError, ValueError):
+                    continue
+                idx = (d - monday).days
+                if 0 <= idx < 7:
+                    week[idx] += max(0, sec)
+
+            self._official_week = week
+            self._official_total = int(data.get("totalReadTime") or sum(week))
+            self._official_days = int(data.get("readDays") or 0)
+            print("[WRS] 官方本周:", week, "合计", self._official_total, "秒", flush=True)
+            self._update_week_chart(force=True)
+            self._set_status("● 已同步官方阅读时长（本周 %s）"
+                             % fmt_duration(self._official_total))
+        except Exception as e:
+            print("[WRS] 官方数据解析失败:", e, flush=True)
+            self._set_status("● 官方数据解析失败，先按本机估算显示")
+        return False
+
     # ---------- 本周阅读时长柱状图 ----------
     # 侧栏只有 ~200px 宽，所以做成「扁长」：矮一点、七根柱子并排，
     # 柱顶直接标时长，下面一行周一~周日。不画 Y 轴刻度（宽度不够，
@@ -1709,32 +1858,51 @@ class WereadApp(Gtk.Application):
         return card
 
     def _update_week_chart(self, force=False):
-        """重算本周数据，有变化才重绘（避免每次轮询都刷一遍）。"""
+        """重算本周数据，有变化才重绘（避免每次轮询都刷一遍）。
+
+        优先用官方统计（微信读书 server 记的那份），拿不到才退回本机估算。
+        """
         area = getattr(self, "week_area", None)
         if area is None:
             return
-        if self.stats is None:
-            data, today = [0] * 7, -1
-        else:
+
+        off = getattr(self, "_official_week", None)
+        if off:
+            data, src = list(off), "official"
+            today = -1
+            try:
+                import datetime
+                today = datetime.date.today().weekday()
+            except Exception:
+                pass
+        elif self.stats is not None:
             try:
                 data, today = self.stats.week_seconds()
             except Exception:
                 data, today = [0] * 7, -1
+            src = "local"
+        else:
+            data, today, src = [0] * 7, -1, "local"
+
         if not force and data == getattr(self, "_week_data", None) \
-                and today == getattr(self, "_week_today", None):
+                and today == getattr(self, "_week_today", None) \
+                and src == getattr(self, "_week_src", None):
             return
         self._week_data = data
         self._week_today = today
-        # 悬停看完整说法，柱顶只放得下紧凑写法
+        self._week_src = src
+
         try:
             total = sum(data)
             peak = max(data) if data else 0
+            tail = "（官方）" if src == "official" else "（本机估算，填 Key 可显示官方数据）"
             if peak > 0:
                 who = self.WEEK_CN[data.index(peak)]
-                area.set_tooltip_text("本周共 %s · 周%s最多 %s"
-                                      % (fmt_duration(total), who, fmt_duration(peak)))
+                area.set_tooltip_text("本周共 %s · 周%s最多 %s%s"
+                                      % (fmt_duration(total), who, fmt_duration(peak), tail))
             else:
-                area.set_tooltip_text("本周还没有阅读记录")
+                area.set_tooltip_text(("本周还没有阅读记录" if src == "official"
+                                       else "本周还没有本机阅读记录") + tail)
         except Exception:
             pass
         area.queue_draw()
@@ -1830,6 +1998,16 @@ class WereadApp(Gtk.Application):
 
             draw_text(self.WEEK_CN[i], cx, base_y + 2, desc_day,
                       (0x1E, 0x7B, 0xE8) if is_today else (0xA8, 0xAE, 0xB6))
+
+    def _official_first(self):
+        """窗口起来后拉第一次（不跟首帧抢时间）。"""
+        self._fetch_official_week()
+        return False
+
+    def _official_periodic(self):
+        """每 10 分钟同步一次。返回 True 保持定时器。"""
+        self._fetch_official_week()
+        return True
 
     def _flush_stats(self):
         if self.stats is None:
@@ -2534,6 +2712,11 @@ class WereadApp(Gtk.Application):
             "light_theme": bool(self.light_switch and self.light_switch.get_active()),
             "pure_mode": bool(self.pure_switch and self.pure_switch.get_active()),
             "bg_mode": bool(getattr(self, "_bg_on", False)),
+            # API Key 存在 self.cfg 里，这里必须带上，否则改任何设置都会把它抹掉。
+            # 优先取输入框里的值：用户刚粘进去还没点保存时，别被旧值覆盖。
+            "weread_api_key": ((self.wr_key_entry.get_text().strip()
+                                if getattr(self, "wr_key_entry", None) is not None
+                                else self.cfg.get("weread_api_key") or "") or ""),
         }
         self.cfg = cfg
         save_config(cfg)
