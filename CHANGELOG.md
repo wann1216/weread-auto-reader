@@ -43,6 +43,16 @@ Key 从 `https://weread.qq.com/r/weread-skills` 获取（形如 `wrk-` 开头）
 - 401/403 提示「Key 无效或已过期」
 - `_save_cfg` 会带上 Key；优先读输入框当前内容，避免改其他设置时把刚粘的 Key 冲掉
 
+
+### 打包
+
+新增 `packaging/rebuild-flatpak.sh`：把 `src/` 的改动就地覆盖进已安装的
+flatpak（秒级、不需要 SDK、不动数据目录）。之前的流程是手工 cp，
+容易漏文件也没法校验，现在带 md5 比对和 dry-run。
+
+另加 `packaging/com.user.wereadautoread.json`（flatpak-builder manifest），
+给需要从零构建的场合用。
+
 ## [1.3.6] - 2026-12-04
 
 新增：侧栏「本周阅读时长」柱状图（扁长样式，柱顶标时长）。

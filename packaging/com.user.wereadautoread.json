@@ -1,0 +1,39 @@
+{
+  "app-id": "com.user.wereadautoread",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "51",
+  "sdk": "org.gnome.Sdk",
+  "command": "weread-auto.py",
+  "finish-args": [
+    "--share=network",
+    "--share=ipc",
+    "--socket=x11",
+    "--socket=wayland",
+    "--device=dri",
+    "--filesystem=home",
+    "--env=LIBGL_ALWAYS_SOFTWARE=1",
+    "--env=WEBKIT_DISABLE_COMPOSITING_MODE=1",
+    "--env=GDK_GL=disable"
+  ],
+  "modules": [
+    {
+      "name": "weread-auto",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 src/weread-auto.py /app/bin/weread-auto.py",
+        "install -Dm644 src/auto_reader.js /app/bin/auto_reader.js",
+        "install -Dm644 src/reading_stats.py /app/bin/reading_stats.py",
+        "install -Dm644 src/book_convert.py /app/bin/book_convert.py",
+        "install -Dm644 src/icons/weread.png /app/bin/icons/weread.png",
+        "install -Dm644 src/icons/weread.png /app/share/icons/hicolor/256x256/apps/com.user.wereadautoread.png",
+        "install -Dm644 packaging/weread-auto.desktop /app/share/applications/com.user.wereadautoread.desktop"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": ".."
+        }
+      ]
+    }
+  ]
+}

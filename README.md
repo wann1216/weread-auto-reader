@@ -13,7 +13,9 @@
 - **时间窗**：只在设定时段内自动阅读（支持跨午夜），离开时段自动暂停
 - **本地书架**：导入 TXT / EPUB / PDF / MOBI / DOC / DOCX，转换为微信读书风格 HTML 离线阅读
 - **扫码登录**：内嵌 WebView 扫码登录，Cookie 持久化，重启不掉登录态
-- **阅读统计**：按天记录阅读时长，口径与微信官方一致
+- **官方阅读时长**：接微信读书只读网关（`/readdata/detail`），柱状图显示的是
+  **服务器记录的真实时长**，不是本机估算；Key 从 `weread.qq.com/r/weread-skills` 获取
+- **阅读统计**：本机按天记录作为兜底，没配 Key 时用它估算
 - **沉浸模式**：一键隐藏控制台与网页侧栏，只看正文
 
 ## ⚠️ 为什么不能最小化
@@ -137,11 +139,30 @@ cd src && ./run-gpu.sh    # 去掉 LIBGL_ALWAYS_SOFTWARE 等三个变量
 > 注意：应用是单实例的（GApplication）。旧实例还在跑时，新启动的进程
 > 只会把窗口叫出来然后退出 —— 测新代码前要先真正退出旧实例（按 Q 或托盘菜单退出）。
 
+### Flatpak
+
+改了代码想马上生效，用原地更新脚本（不用装 SDK，秒级完成）：
+
 ```bash
-# Flatpak 构建
-flatpak-builder --user --install build-dir packaging/flatpak-metadata
+./packaging/rebuild-flatpak.sh --dry-run   # 先看差哪些文件
+./packaging/rebuild-flatpak.sh             # 覆盖进已安装的应用
+```
+
+它只覆盖部署目录里的程序文件，**不动数据目录**（登录态、阅读统计、本地书）。
+
+> ⚠️ 这是原地改，部署的 commit 校验和会过期；`flatpak update` / `flatpak repair`
+> 会把程序还原成旧版。要正经重装用下面的 manifest。
+
+从零构建（需要 `org.gnome.Sdk//51`）：
+
+```bash
+flatpak-builder --user --install --force-clean build-dir \
+    packaging/com.user.wereadautoread.json
 flatpak run com.user.wereadautoread
 ```
+
+> PDF 转换依赖 `pypdf`。就地装的版本里已经带了；用 manifest 从零构建的话，
+> 需要自行把 pypdf 一起装进 `/app/bin/pypdf`，否则只影响 PDF 导入这一项。
 
 `book_convert.py` 的 PDF 转换依赖 `pypdf`：
 
