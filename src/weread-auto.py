@@ -1001,6 +1001,10 @@ class WereadApp(Gtk.Application):
         self._official_week = None
         self._official_total = 0
         self._fetching = False
+        # 上报健康自愈：见 _check_report_health()
+        self._prev_official_total = None
+        self._active_acc = 0            # 自上次官方数值上涨以来，累计"在正文页阅读"的秒数
+        self._last_reload_at = 0.0
         # 图在上、Key 输入在下（侧栏越往下越次要，输入是一次性的事）
         side.pack_start(self._build_week_chart(), False, False, 0)
         side.pack_start(self._build_official_card(), False, False, 0)
@@ -1809,6 +1813,7 @@ class WereadApp(Gtk.Application):
 
             self._official_week = week
             self._official_total = int(data.get("totalReadTime") or sum(week))
+            self._check_report_health(self._official_total)
             self._official_days = int(data.get("readDays") or 0)
             print("[WRS] 官方本周:", week, "合计", self._official_total, "秒", flush=True)
             self._update_week_chart(force=True)
@@ -1818,6 +1823,43 @@ class WereadApp(Gtk.Application):
             print("[WRS] 官方数据解析失败:", e, flush=True)
             self._set_status("● 官方数据解析失败，先按本机估算显示")
         return False
+
+    # ---------- 上报健康自愈 ----------
+    def _check_report_health(self, total):
+        """官方数字不动、但我们确实在读 → 重载页面。
+
+        实测（2026-12-05）：应用连续跑 18 小时后，微信那边的上报悄悄失效——
+        页面自身状态仍是 running=true / reader=true / visible，本地统计照涨，
+        但服务端的阅读时长纹丝不动。手动重启应用后立刻恢复（7668→7758 秒）。
+
+        所以这里做个看门狗：只要「我们认定在正文页阅读的时间」累积够久，
+        而官方总计一点没涨，就重载一次页面，把上报通道重新拉起来。
+        有官方 Key 才启用；没 Key 无从判断，不动作。
+        """
+        import time as _t
+        now = _t.monotonic()
+        prev = getattr(self, "_prev_official_total", None)
+        if prev is None or total > prev:
+            # 第一次取到，或者官方在涨 —— 健康，清零计数
+            self._prev_official_total = total
+            self._active_acc = 0
+            return
+
+        # 官方没涨：看这期间我们累计了多少"真正在正文页"的时间
+        if self._active_acc < 1200:          # 20 分钟
+            return
+        if now - getattr(self, "_last_reload_at", 0.0) < 1800:   # 半小时内只重载一次
+            return
+
+        self._last_reload_at = now
+        self._active_acc = 0
+        print("[WRS] 官方计数停滞 20 分钟，重载页面尝试恢复上报", flush=True)
+        self._set_status("● 云端计数停滞，正在重载页面恢复…")
+        try:
+            if self.webview is not None:
+                self.webview.reload()
+        except Exception as e:
+            print("[WRS] 重载失败:", e, flush=True)
 
     # ---------- 本周阅读时长柱状图 ----------
     # 侧栏只有 ~200px 宽，所以做成「扁长」：矮一点、七根柱子并排，
@@ -2934,13 +2976,21 @@ class WereadApp(Gtk.Application):
                 # 所以窗口在后台时按墙钟累加出来的时长微信根本不认，
                 # 必须和它对齐，否则界面显示会虚高好几倍。
                 if self.stats is not None:
+                    # 只统计「真在正文页、且页面已加载完」的时间。
+                    # 之前漏了 reader / rs 两个条件，导致停在首页、书籍详情页、
+                    # 或者页面加载中的时间也被算进去 —— 本地数字因此虚高，
+                    # 和微信官方的统计差得越来越远。
                     active = bool(d.get("running")) and not d.get("manualPause") \
                         and not d.get("halted") and not d.get("switching") \
+                        and d.get("reader") and d.get("rs") == "complete" \
                         and d.get("visible", True)
                     try:
                         self.stats.tick(active)
                     except Exception as e:
                         print("[STATS] tick 异常:", e, flush=True)
+                    # 供上报自愈判断：这一轮是不是真的在正文页读
+                    if active:
+                        self._active_acc = getattr(self, "_active_acc", 0) + 3
                     # 每 30 轮（约 1 分钟）落一次盘，避免频繁写磁盘
                     self._stats_save_tick += 1
                     if self._stats_save_tick >= 30:
