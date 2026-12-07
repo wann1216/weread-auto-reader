@@ -6,7 +6,7 @@
 - 设定翻页间隔（默认 20 秒）
 - 读完自动跳推荐第一本，间隔不变
 """
-import os, sys, json, threading, urllib.request, urllib.error
+import os, sys, json, time, threading, urllib.request, urllib.error
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -1021,6 +1021,8 @@ class WereadApp(Gtk.Application):
         if (self.cfg.get("weread_api_key") or "").strip():
             GLib.timeout_add(1500, self._official_first)
             GLib.timeout_add_seconds(600, self._official_periodic)
+        # 内存看门狗：不管有没有 Key 都要跑
+        GLib.timeout_add_seconds(600, self._mem_watchdog)
 
         # 键盘左右键手动翻页：方向键在 WebView 内也能用，
         # 但有些情况下焦点在侧栏控件上会被吞掉，所以在窗口级兜一层。
@@ -1823,6 +1825,71 @@ class WereadApp(Gtk.Application):
             print("[WRS] 官方数据解析失败:", e, flush=True)
             self._set_status("● 官方数据解析失败，先按本机估算显示")
         return False
+
+    # ---------- 内存：定期回收 + WebKit 渲染进程看门狗 ----------
+    def _webkit_rss_mb(self):
+        """读自己名下的 WebKitWebProcess 占用（MB）。
+
+        实测：连跑 30 小时后这个进程能涨到 670MB+，而主进程只有 110MB。
+        真正的内存大头在渲染进程，宿主自己省不了多少。
+        """
+        total = 0
+        me = os.getpid()
+        try:
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    # 进程名在 /proc/*/comm 里会被截断到 15 字符（WebKitWebProces），
+                    # 用 startswith 判断，别拿全名比。
+                    with open("/proc/%s/comm" % pid, encoding="utf-8", errors="ignore") as f:
+                        if not f.read().strip().startswith("WebKitWeb"):
+                            continue
+                    with open("/proc/%s/status" % pid, encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                    if "\nPPid:\t%d" % me not in txt:
+                        continue
+                    for line in txt.splitlines():
+                        if line.startswith("VmRSS:"):
+                            total += int(line.split()[1]) // 1024
+                except Exception:
+                    continue
+        except Exception:
+            return 0
+        return total
+
+    def _mem_trim(self):
+        """把 Python 侧空闲内存还给系统（glibc 默认不还）。"""
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+    def _mem_watchdog(self):
+        """每 10 分钟看一眼：渲染进程太大就重载页面（唯一能真正回收的办法）。"""
+        mb = self._webkit_rss_mb()
+        limit = int(self.cfg.get("webkit_mem_limit_mb", 800))
+        if mb:
+            print("[MEM] WebKitWebProcess %d MB（阈值 %d）" % (mb, limit), flush=True)
+        self._mem_trim()
+        if mb and mb > limit:
+            now = time.monotonic()
+            if now - getattr(self, "_last_mem_reload", 0.0) > 3600:
+                self._last_mem_reload = now
+                print("[MEM] 渲染进程 %d MB 超阈值，重载页面回收内存" % mb, flush=True)
+                self._set_status("● 内存占用 %d MB，重载页面回收中…" % mb)
+                try:
+                    if self.webview is not None:
+                        self.webview.reload()
+                except Exception as e:
+                    print("[MEM] 重载失败:", e, flush=True)
+        return True
 
     # ---------- 上报健康自愈 ----------
     def _check_report_health(self, total):
@@ -2700,12 +2767,36 @@ class WereadApp(Gtk.Application):
                 pass
             print("[BG] 还原窗口: full=%s max=%s" % (
                 saved.get("full"), saved.get("max")), flush=True)
-            win.present()
-            self._apply_look()   # 侧栏要不要显示交回「纯阅读模式」决定
-            self._set_status("● 已恢复界面")
-            print("[BG] 退出后台计时模式", flush=True)
+            # 先别急着 present + 显示侧栏。
+            # 刚才的 resize 已经触发一次整页重排；紧接着 show 侧栏（248px）
+            # 又会改一次可用宽度，等于让 WebKit 连着重排两遍，这就是"卡"的来源。
+            # 等这一帧尺寸落地后再一次性补 UI，只重排一次。
+            self._transition_until = time.monotonic() + 0.9
+            GLib.timeout_add(70, self._bg_restore_finish)
+            print("[BG] 退出后台计时模式（UI 延后 70ms 补齐）", flush=True)
         if user:
             self._save_cfg()
+        return False
+
+    def _bg_restore_finish(self):
+        """后台模式退出后的补帧：一次性把窗口提到前台并还原外观。
+
+        推迟 70ms 的原因：resize 本身已经让 WebKit 重排一次，紧接着
+        show 侧栏又改宽度会再排一次。等首帧落地后再补，只承担一次重排。
+        """
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            win.present()
+        except Exception:
+            pass
+        try:
+            self._apply_look()   # 侧栏要不要显示交回「纯阅读模式」决定
+        except Exception:
+            pass
+        self._set_status("● 已恢复界面")
+        # 过渡标志留到重排彻底结束（轮询已经停了 0.9 秒，够 WebKit 排完）
         return False
 
     def _apply_look(self):
@@ -2870,6 +2961,11 @@ class WereadApp(Gtk.Application):
             self.status_label.set_label(text)
 
     def _poll_status(self):
+        # 窗口尺寸切换的过渡期：直接跳过这一轮。
+        # 回正常窗口时 WebKit 要对整页重排（这机器是软件渲染，重排很贵），
+        # 这时候再往里丢 JS、再读一次状态，等于跟重排抢 CPU，表现为"卡一下"。
+        if time.monotonic() < getattr(self, "_transition_until", 0.0):
+            return True
         # 后台翻页兜底：窗口最小化(_render_fg=False)后 WebKit
         # 会节流 JS 定时器，翻页 timer 可能不触发——由宿主每 3 秒轮询驱动
         # hostTick（内部按"应翻时刻已到"幂等执行，不会重复翻页）。
