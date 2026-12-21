@@ -540,6 +540,9 @@ class WereadApp(Gtk.Application):
         self._everStarted = False   # 是否开始过（用于按钮状态回显）
         self._firstInject = True    # 程序启动后的首次注入（清除上次停止标记）
         self._local_book = None     # 当前打开的本地书（None = 在微信读书网页）
+        # 用户主动点「⌂ 首页」/本地书返回：首页加载后要停在首页，
+        # 不能被无人值守又拉回书里（站内点「首页」链接则由 JS 自己记标记）
+        self._pending_home_hold = False
         # 阅读时长统计。模块加载失败时为 None，界面显示"—"，其余功能照常。
         self.stats = None
         if ReadingStats is not None:
@@ -1052,6 +1055,7 @@ class WereadApp(Gtk.Application):
         def go():
             try:
                 if self.webview is not None:
+                    self._pending_home_hold = False
                     self.webview.load_uri(HOME_URL)
             except Exception as e:
                 print("[WARN] 加载首页失败:", e, flush=True)
@@ -2253,6 +2257,7 @@ class WereadApp(Gtk.Application):
             self._set_status("● 图书文件已丢失，请重新导入")
             return
         self._firstInject = False   # 本地书不需要 freshStart 去微信读书找书
+        self._pending_home_hold = False
         self._local_book = book
         # 旧版导入的书是旧模板烘焙的（没有返回按钮）：打开时顺手升级，
         # 否则升级程序后老书依然出不去。
@@ -2262,16 +2267,22 @@ class WereadApp(Gtk.Application):
         self._set_status("● 正在打开《%s》…" % book.get("title", "")[:16])
 
     def open_home(self):
-        """退出本地书，回到微信读书首页。
+        """退出本地书 / 点「⌂ 首页」：回到微信读书首页并停在首页。
 
-        不改 _firstInject：首页加载后注入的 JS 看门狗（每 1 秒一轮）会
-        在"无人值守"开启且未停止时自己找书接着读。若用户此前明确点过
-        "停止"，则保持停止——不能因为点了个返回就把他的决定清掉。
+        以前首页加载后注入的 JS 看门狗会在"无人值守"开启时立刻
+        自动找书（自动续读上次的书 / 点第一张书卡），用户看到的是
+        "点了首页根本没回去，又跳回书里"。现在置一个「首页停留」标记
+        （JS 侧 localStorage，跨页面重载保留），看门狗遇到它就不再
+        自动找书；用户点「开始」或自己打开一本书后自动解除。
+        不改 _firstInject：启动时的首次注入仍按正常无人值守流程找书。
         """
         self._local_book = None
+        self._pending_home_hold = True
         self._sync_back_btn()
+        # 尽力同步告知当前页（本站链接点击由 JS 监听器负责，这里是宿主按钮）
+        self.js("window.__WR && window.__WR.setHomeHold && window.__WR.setHomeHold(true)")
         self.webview.load_uri(HOME_URL)
-        self._set_status("● 已返回微信读书")
+        self._set_status("● 已返回微信读书首页（点「开始」继续自动阅读）")
 
     def _sync_back_btn(self):
         """标题栏「← 微信读书」按钮只在看本地书时出现。"""
@@ -2375,7 +2386,21 @@ class WereadApp(Gtk.Application):
 
     def _inject(self):
         try:
-            self.js(js_inject_auto_reader())
+            script = js_inject_auto_reader()
+            if getattr(self, "_pending_home_hold", False):
+                # 宿主主动回首页（⌂ 首页 / 本地书返回 / 删除本地书）：同一次
+                # 求值里就置上停留标记，赶在 300ms 后重放设置之前生效。
+                # 只在加载完成的确实不是书籍页面时才置：若用户在首页加载完成
+                # 前又点进了某本书（reader/book 路由），不能把停留标记带过去。
+                self._pending_home_hold = False
+                try:
+                    uri = self.webview.get_uri() or ""
+                except Exception:
+                    uri = ""
+                if "/web/reader/" not in uri and "/web/book/" not in uri:
+                    script += ("\n;window.__WR && window.__WR.setHomeHold && "
+                               "window.__WR.setHomeHold(true);")
+            self.js(script)
             if self._firstInject:
                 # 程序刚启动：清掉上次残留的“停止”标记，按默认设置自动阅读
                 self._firstInject = False
@@ -3003,7 +3028,7 @@ class WereadApp(Gtk.Application):
                 # 状态变化时才写一行日志，便于事后排查（避免每 2 秒刷屏）
                 sig = (d.get("running"), d.get("reader"), d.get("rs"),
                        d.get("halted"), d.get("manualPause"), d.get("autoPilot"),
-                       d.get("switching"), d.get("winActive"))
+                       d.get("switching"), d.get("winActive"), d.get("homeHold"))
                 if sig != getattr(self, "_last_sig", None):
                     self._last_sig = sig
                     try:
@@ -3033,6 +3058,8 @@ class WereadApp(Gtk.Application):
                     self._set_status("● 页面加载中…")
                 elif d.get("manualPause"):
                     self._set_status("● 已暂停（点按钮继续）")
+                elif d.get("homeHold") and not d.get("running"):
+                    self._set_status("● 已停在首页（点「开始」继续自动阅读）")
                 elif not d.get("autoPilot") and not d.get("running"):
                     self._set_status("● 手动模式（未开无人值守）")
                 elif d.get("running"):
@@ -3046,6 +3073,7 @@ class WereadApp(Gtk.Application):
                                          (d.get("seconds") or self.interval))
                 elif (d.get("reader") and d.get("autoPilot") and
                       not d.get("manualPause") and
+                      not d.get("homeHold") and
                       d.get("rs") == "complete"):
                     # 页面在后台被 WebKit 重载后，JS 状态归零但已在正文页：
                     # 不再干等 watchdog 下一轮，立刻拉起，避免用户回来看到“停了”。

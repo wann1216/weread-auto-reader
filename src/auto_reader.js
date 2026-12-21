@@ -611,6 +611,43 @@
       else window.sessionStorage.removeItem(PICK_KEY);
     } catch (e) {}
   }
+
+  // ===== 用户手动回首页/书架：停在首页，不再被无人值守拉回书里 =====
+  // 场景：阅读中点站点顶栏「首页」「我的书架」或控制台「⌂ 首页」。
+  // 以前页面一加载，看门狗就 autoFindBook()→「自动续读上次的书」/点书卡，
+  // 瞬间又跳回阅读页，用户看到的是"点了首页根本回不去"。
+  // 跨页跳转用 localStorage 记住；用户点「开始」或自己打开一本书后清除。
+  var HOME_HOLD_KEY = '__wr_home_hold';
+  function homeHoldGet() {
+    try { return localStorage.getItem(HOME_HOLD_KEY) === '1'; } catch (e) { return false; }
+  }
+  function homeHoldSet(v, quiet) {
+    var cur = homeHoldGet();
+    try {
+      if (v) localStorage.setItem(HOME_HOLD_KEY, '1');
+      else localStorage.removeItem(HOME_HOLD_KEY);
+    } catch (e) {}
+    if (!!v && !cur && !quiet) {
+      // 手动回首页：立刻停掉翻页与待执行的跳转，别在页面卸载前又跳走
+      S.running = false;
+      S.gen++;
+      if (S.timer) { clearTimeout(S.timer); S.timer = null; }
+      S.switching = false;
+      S.nextAt = 0;
+      // 在阅读页上置的标记：导航尚未完成期间页仍停在 reader 路由，
+      // 看门狗不能把它误判成"用户又点进书"而提前解除，否则又会被拉回书里。
+      // 在首页/书架页上置的标记（宿主按钮或首页重载）不算 _holdSelf，
+      // 之后用户自己点进书时看门狗要能正常解除停留。
+      S._holdSelf = inBookRoute();
+      log('已回首页：暂停自动找书（点「开始」或打开一本书继续）');
+    } else if (!v && cur && !quiet) {
+      S._holdSelf = false;
+      log('已恢复自动找书');
+    }
+  }
+  function inBookRoute() {
+    return isLocalBook() || /\/web\/(reader|book)\//.test(location.href || '');
+  }
   function guessState() {
     // 改用 localStorage —— sessionStorage 在应用重启后清空，
     // 会导致"已读过的猜你喜欢书目"全部忘记，又从第一本重读。
@@ -895,6 +932,8 @@
     }
     if (S.switching) return;
     S.switching = true;
+    homeHoldSet(false, true);   // 自动换书回首页，不能被"手动回首页"标记拦住
+    S._holdSelf = false;
     S.blankFlip = 0;                          // 别把上一本末页的计数带到新书
     try { markTriedCurrent(); } catch (e) {}   // 读完的这本别再选回来
     log('本书读完，回首页按「猜你喜欢」顺序换下一本');
@@ -991,6 +1030,7 @@
 
   function autoFindBook() {
     if (S.switching || isReaderPage()) return;
+    if (homeHoldGet()) return;   // 用户手动回首页/书架：停在首页，不自动找书
     if (isLoginPage()) {
       // 只在状态变化时记一次，避免每秒刷屏
       if (!S._loginLogged) { S._loginLogged = true; log('等待登录：已暂停自动找书'); }
@@ -1528,6 +1568,20 @@
         return;
       }
       S._rsLogged = false;
+      // 用户手动回首页/书架后停在首页；若用户自己点进一本书（reader/book 路由），
+      // 说明又要读了，解除停留并恢复自动阅读。
+      if (homeHoldGet()) {
+        if (inBookRoute() && !S._holdSelf) {
+          // 从导航页自己点进一本书：解除停留，恢复自动阅读
+          homeHoldSet(false, true);
+          log('已回到书籍页面，恢复自动阅读');
+        } else {
+          // 有停留标记但还在书里（多半是回首页的导航还没完成）→ 继续等
+          if (!S._holdLogged) { S._holdLogged = true; log('已停在首页（手动回首页），不自动找书'); }
+          return;
+        }
+      }
+      S._holdLogged = false;
       if (!isReaderPage()) {
         autoFindBook();            // 打开软件/读完换书后自己找书
       } else {
@@ -1567,6 +1621,7 @@
   // 注意与页面内跳转区分——跳转时不会调用，所以本次点“停止”依然有效。
   function freshStart() {
     clearHalt();
+    homeHoldSet(false, true);   // 重新打开软件：回到正常的无人值守流程
     S.manualPause = false;
     S.pages = 0; S.stuck = 0; S.lastSnap = ''; S.blankFlip = 0;
     log('新会话启动：清除上次停止标记，准备自动阅读');
@@ -1575,6 +1630,7 @@
 
   function start(sec) {
     clearHalt();            // 手动开始 → 解除停止状态
+    homeHoldSet(false);     // 用户手动开始 → 解除"停在首页"状态
     // 手动开始必须一并清掉"用户暂停"标记，否则点继续后
     // 翻页是恢复了，但状态行一直显示"已暂停"、阅读时长也不计入统计。
     S.manualPause = false;
@@ -1600,6 +1656,7 @@
   // 无人值守开关：开启后立即触发一次找书/开始
   // fromHost=true 表示是宿主在页面加载后自动套用设置，不应解除用户的“停止”决定
   function setAutoPilot(enable, fromHost) {
+    var wasOn = S.autoPilot;
     S.autoPilot = !!enable;
     if (enable) {
       if (fromHost) {
@@ -1608,8 +1665,16 @@
           log('保持停止状态（可点“开始”或重新勾选无人值守恢复）');
           return;
         }
+        if (homeHoldGet()) {
+          // 手动回首页的停留标记跨页保留：重放设置时不能把它清掉
+          log('保持首页停留状态（点“开始”或打开一本书继续）');
+          return;
+        }
       } else {
         clearHalt();   // 用户主动开启 → 解除停止
+        // 只有"无人值守"从关到开（用户主动勾选）才解除首页停留；
+        // 改时间段/外观等其它设置也会走 apply_settings(false)，不能顺带跳回书里。
+        if (!wasOn) homeHoldSet(false, true);
       }
     }
     S.manualPause = false;
@@ -1651,6 +1716,7 @@
       // 页面是否可见。微信自己只在 visible 时计阅读时长（实测：窗口最小化时
       // 一次都不上报，窗口可见时每 30 秒上报一次 rt=30），宿主统计要和它对齐。
       visible: document.visibilityState === 'visible',
+      homeHold: homeHoldGet(),
       ready: true
     });
   }
@@ -1662,6 +1728,7 @@
     setTimezoneOffset: setTimezoneOffset, setHostClock: setHostClock,
     setAutoPilot: setAutoPilot,
     freshStart: freshStart,
+    setHomeHold: homeHoldSet,
     setLook: setLook,
     flip: flip, flipPrev: flipPrev, nextBook: nextBook,
     // 宿主后台驱动：窗口最小化后 WebKit 会节流 JS 定时器，
@@ -1695,10 +1762,41 @@
         winActive: inTimeWindow(),
         running: S.running, autoPilot: S.autoPilot,
         halted: S.halted || S.hardStop, manualPause: S.manualPause,
+        homeHold: homeHoldGet(),
         bookmarks: bookmarkProbe()
       });
     }
   };
+
+  // 监听用户点击站点「首页 / 我的书架」链接：跨页记住"这次是自己要回去的"，
+  // 免得页面一加载就被无人值守又拉回书里。捕获阶段注册，站点路由拦截也拦不住。
+  function bindHomeLinkClick() {
+    try {
+      if (window.__wrHomeClickBound) return;
+      window.__wrHomeClickBound = true;
+      document.addEventListener('click', function (ev) {
+        try {
+          var t = ev.target;
+          while (t && t.nodeType === 1) {
+            if (t.tagName === 'A') {
+              var raw = t.getAttribute('href') || '';
+              if (/^https?:\/\/weread\.qq\.com/.test(raw)) {
+                raw = raw.replace(/^https?:\/\/weread\.qq\.com/, '') || '/';
+              }
+              var path = raw.split(/[?#]/)[0];
+              // 不管是读者页还是首页/书架，点「首页」「我的书架」都算
+              // 用户主动回导航页：置停留，别让无人值守马上又跳进书里。
+              if (path === '/' || path === '/web/shelf' || path === '/web/shelf/') {
+                homeHoldSet(true);
+              }
+              break;
+            }
+            t = t.parentNode;
+          }
+        } catch (e) {}
+      }, true);
+    } catch (e) {}
+  }
 
   // 恢复持久停止标记：上次用户点了“停止”，本次打开保持不自动跳，等用户手动开始
   try {
@@ -1707,6 +1805,7 @@
     }
   } catch (e) {}
 
+  bindHomeLinkClick();
   startWatchdog();
   log('自动阅读脚本已注入');
 })();

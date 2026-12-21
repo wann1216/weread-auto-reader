@@ -2,13 +2,14 @@
 
 登录微信读书网页版，按设定间隔自动翻页，读完后自动从首页「猜你喜欢」继续下一本——桌面端的无人值守阅读工具。
 
-![GTK3](https://img.shields.io/badge/UI-GTK3-blue) ![Python](https://img.shields.io/badge/Python-3.x-blue) ![Flatpak](https://img.shields.io/badge/Packaging-Flatpak-green) ![Version](https://img.shields.io/badge/version-1.1.0-brightgreen)
+![GTK3](https://img.shields.io/badge/UI-GTK3-blue) ![Python](https://img.shields.io/badge/Python-3.x-blue) ![Flatpak](https://img.shields.io/badge/Packaging-Flatpak-green) ![Version](https://img.shields.io/badge/version-1.4.1-brightgreen)
 
 ## 功能
 
 - **自动翻页**：间隔可调（默认 20 秒，±3 秒随机抖动），模拟自然阅读节奏
 - **无人值守**：自动找书、进入正文、读完换书，全程无需人工干预
 - **读完换书**：按首页「猜你喜欢」从左到右逐本阅读，本批读完后自动「换一批」继续
+- **回首页停留**：点站点「首页」「我的书架」或控制台「⌂ 首页」后停在首页，不会被无人值守自动拉回书里；点「开始」或自己打开一本书即恢复自动阅读
 - **后台计时**：窗口缩成小条置底，藏在你其他窗口后面，微信照常统计时长（见下文「为什么不能最小化」）
 - **时间窗**：只在设定时段内自动阅读（支持跨午夜），离开时段自动暂停
 - **本地书架**：导入 TXT / EPUB / PDF / MOBI / DOC / DOCX，转换为微信读书风格 HTML 离线阅读
@@ -63,7 +64,7 @@
 | 标题栏 🕐 图标 | 开关「后台计时」：小窗置底，微信照常计时 |
 | `后台计时（小窗置底）` 复选框 | 同上，与标题栏图标双向同步 |
 | `⤓ 后台阅读` | 退到系统托盘继续翻页（**不计时长**，见上节） |
-| `← 上一页` / `⟶` / `⌂ 首页` | 手动翻页与回首页 |
+| `← 上一页` / `⟶` / `⌂ 首页` | 手动翻页与回首页（回首页后停留，不自动跳回书里） |
 | `＋ 导入` | 导入本地 TXT / EPUB / PDF / MOBI / DOC / DOCX |
 | `📚 我的书` | 本地书架，支持从书架删除 |
 | `隐藏控制台` | 沉浸模式：只看正文 |
@@ -177,6 +178,7 @@ pip install pypdf
 3. 点「▶ 开始自动阅读」——若当前不在正文页，会自动找一本书进入
 4. 要挂着攒时长：点标题栏的 🕐 图标（或勾选「后台计时」）进入小窗置底模式
 5. 读完全书后自动回首页，从「猜你喜欢」左上第一本继续
+6. 想临时离开阅读：点站点「首页」「我的书架」或控制台「⌂ 首页」会停在首页，不会又被拉回书里；点「▶ 开始自动阅读」或自己点开一本书就恢复
 
 ## 已知限制
 
@@ -188,7 +190,7 @@ pip install pypdf
 
 ## 版本
 
-**v1.1.0** — 修复末页卡死与时长虚高，新增后台计时模式。详见 [CHANGELOG.md](CHANGELOG.md)。
+**v1.4.1** — 修复点「首页」/「我的书架」被无人值守立刻拉回书里；补充页面空白（字体缓存污染）排查说明。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 说明
 
