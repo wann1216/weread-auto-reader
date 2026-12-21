@@ -180,6 +180,36 @@ pip install pypdf
 5. 读完全书后自动回首页，从「猜你喜欢」左上第一本继续
 6. 想临时离开阅读：点站点「首页」「我的书架」或控制台「⌂ 首页」会停在首页，不会又被拉回书里；点「▶ 开始自动阅读」或自己点开一本书就恢复
 
+## 排查：打开后页面空白 / 一直不翻页
+
+如果应用窗口正常、日志里反复出现 `[LOOK] ret: no __WR`、`[WRST] {}`，页面一直
+空白或停在加载中，多半是**字体缓存跨版本污染**（本机实测）：
+
+- 宿主 fontconfig 是 2.13.1，只认 `*-le64.cache-7`；flatpak 运行时
+  （`org.gnome.Platform//51`）的 fontconfig 是 2.18，写的是 `*-le64.cache-9~12`
+- 两边缓存目录（`~/.cache/fontconfig` 与
+  `~/.var/app/com.user.wereadautoread/cache/fontconfig`）同时混入对方版本的
+  缓存文件后，flatpak 内 `fc-match sans:lang=zh` 会错误匹配到
+  `EBGaramond-Initials.woff`，WebKit 渲染进程 100% 忙等、页面永远白屏
+
+处理：退出应用，删掉两个缓存目录里非当前版本的 `*-le64.cache-*` 文件（缓存可
+重建，删除安全），再重建宿主缓存：
+
+```bash
+# 1) 宿主缓存只留 cache-7（先看版本：fc-list --version）
+find ~/.cache/fontconfig -name '*-le64.cache-*' ! -name '*-le64.cache-7' -delete
+fc-cache -f
+# 2) flatpak 应用缓存只留 cache-12（运行时是 fontconfig 2.18）
+find ~/.var/app/com.user.wereadautoread/cache/fontconfig \
+     -name '*-le64.cache-*' ! -name '*-le64.cache-12' -delete
+# 3) 验证：应输出中文字体（如 wqy-zenhei.ttc）
+flatpak run --command=fc-match com.user.wereadautoread 'sans:lang=zh'
+```
+
+> 注意：不要在 flatpak 里带着宿主 `XDG_CACHE_HOME` 跑 `fc-cache`，否则会把
+> cache-9~12 写进宿主缓存、重新把两边都污染。日常用启动脚本时已自动调用清理
+> 脚本（见 `~/.local/bin/fontconfig-cache-guard.sh`），无需手工处理。
+
 ## 已知限制
 
 - 依赖微信读书网页版当前 DOM 结构；官方改版后可能需要适配选择器

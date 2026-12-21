@@ -25,6 +25,13 @@
 - 重放设置 `setAutoPilot(true, fromHost=true)` 不会清掉停留标记；只有用户把
   「无人值守」从关拨到开才解除
 
+### 文档：补充「打开后页面空白 / 一直不翻页」的字体缓存排查
+
+本机宿主 fontconfig 2.13.1 与 flatpak 运行时 fontconfig 2.18 的缓存版本不同
+（`cache-7` vs `cache-9~12`）；两边缓存同时被跨版本文件污染后，flatpak 内
+`fc-match sans:lang=zh` 会错误匹配到 `EBGaramond-Initials.woff`，WebKit 渲染
+进程 100% 忙等、页面永远白屏。README 补充了清理两处缓存并重建的排查步骤。
+
 ## [1.4.0] - 2026-12-07
 
 ### 修：退出后台计时模式时卡顿
